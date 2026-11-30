@@ -52,6 +52,14 @@ def test_names_short_words_and_unclear_cases_are_left_as_read():
     assert spelling.closest_word("Steele", spelling._NAME_WORDS) is None
 
 
+def test_a_figure_beside_a_common_word_is_kept():
+    name, changes = spelling.fix_text("OM TRADERS2", spelling._NAME_WORDS, unsure)
+    assert name == "OM TRADERS2" and changes == []
+    address, changes = spelling.fix_text("Shop 4, Sector5, Phase2", spelling._ADDRESS_WORDS, unsure)
+    assert address == "Shop 4, Sector5, Phase2" and changes == []
+    assert spelling.fix_text("0M TRADER5", spelling._NAME_WORDS, unsure)[0] == "0M TRADERS"  # a look-alike figure
+
+
 def test_party_fields_of_a_photo_are_fixed_and_the_changes_listed():
     words = [Word("M/s.", 0.1, 0.1, 0.15, 0.12, 0.99), Word("Kavya", 0.16, 0.1, 0.25, 0.12, 0.99),
              Word("Lovistics", 0.26, 0.1, 0.4, 0.12, 0.97), Word("Pvt.", 0.41, 0.1, 0.45, 0.12, 0.99),

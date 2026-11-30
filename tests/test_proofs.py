@@ -142,10 +142,19 @@ def test_a_date_without_its_strokes_above_a_lower_label(matcher):
 
 
 def test_the_letters_of_a_logo_are_not_part_of_the_name(matcher):
-    for heading, name in (("Om OM TRADERS", "OM TRADERS"), ("M/S OM TRADERS", "M/S OM TRADERS"),
-                          ("The OM TRADERS", "The OM TRADERS")):
-        _, got = _read(_row(0.13, (heading, 0.30)) + _row(0.92, ("For OM TRADERS", 0.60)), matcher)
-        assert got["seller"]["name"] == name
+    for signed in (False, True):  # 'For OM TRADERS' alone, or above 'Authorised Signatory'
+        for heading, foot, name in (("Om OM TRADERS", "OM TRADERS", "OM TRADERS"),
+                                    ("M/S OM TRADERS", "OM TRADERS", "M/S OM TRADERS"),
+                                    ("The Kavya Trading House", "Kavya Trading House", "The Kavya Trading House"),
+                                    ("OM TRADERS", "M/S OM TRADERS", "OM TRADERS"),
+                                    ("KVTKavya Trading House", "Kavya Trading House", "Kavya Trading House")):
+            words = _row(0.13, (heading, 0.30)) + _row(0.90, (f"For {foot}", 0.60))
+            _, got = _read(words + (_row(0.93, ("Authorised Signatory", 0.60)) if signed else []), matcher)
+            assert got["seller"]["name"] == name, (heading, foot, signed)
+    from invoice_parser.extract import _without_logo
+    assert _without_logo("M/SOM TRADERS", "OM TRADERS") == "M/SOM TRADERS"
+    assert _without_logo("Kavya Trading House", "Trading House") == "Kavya Trading House"  # a word, not a logo
+    assert _without_logo("OM TRADERS", "OM TRADERS") == "OM TRADERS"
 
 
 def test_a_state_or_a_gstin_is_never_a_party_name(matcher):

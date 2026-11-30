@@ -915,8 +915,9 @@ _LOOK_ALIKE_LETTERS = str.maketrans("l1|!05", "iiiios")
 
 def _same_name(a, b):
     """'Mill Hill Tiles Pvt Ltd' printed at the top and 'MiII HiII TiIes Pvt LId' read in the small print of
-    the signature: the same name once the look-alike letters (l / I / 1, 0 / O, 5 / S) are made equal."""
-    a, b = a.lower(), b.lower()
+    the signature: the same name once the look-alike letters (l / I / 1, 0 / O, 5 / S) are made equal.
+    'M/S' before one of them does not count."""
+    a, b = (re.sub(r"^\s*m\s*/\s*s\b[.\s]*", "", name.lower()) for name in (a, b))
     return max(fuzz.ratio(a, b), fuzz.ratio(a.translate(_LOOK_ALIKE_LETTERS), b.translate(_LOOK_ALIKE_LETTERS))) >= 85
 
 
@@ -938,9 +939,18 @@ def _heading_text(line, anchor):
 
 
 def _without_logo(heading, name):
-    """The heading without a logo's letters read in front of it: 'Om OM TRADERS' with 'OM TRADERS' after 'For'."""
-    m = re.fullmatch(rf"(?i)(\S{{1,3}})\s+({re.escape(name)})", heading.strip())
-    return m.group(2) if m and not re.fullmatch(r"(?i)m\W*s\.?|shri|sri|the|dr\.?|mr\.?|new", m.group(1)) else heading
+    """The heading without a logo's letters read in front of it, apart or run into the name: 'Om OM TRADERS'
+    or 'OMTOm Traders' with 'Om Traders' after 'For'. 'M/S', 'Shri', 'The' ... are part of the name."""
+    heading = heading.strip()
+    before = heading[:len(heading) - len(name)]
+    if not before or not heading.lower().endswith(name.lower()):
+        return heading
+    logo = before.strip()
+    apart = before != before.rstrip()
+    if re.fullmatch(r"(?i)m\W*s\.?|shri|sri|the|dr\.?|mr\.?|new", logo) or \
+            not re.fullmatch(r"\S{1,3}" if apart else r"[A-Z]{2,4}", logo):
+        return heading
+    return heading[len(before):]
 
 
 def _seller_named_twice(lines, label_cells):
@@ -1011,7 +1021,7 @@ def _seller_from_signature(lines, label_cells):
                     break
                 for anchor in top.cell_boxes:
                     if _same_name(name, anchor.text):
-                        value = parse_party([_heading_text(top, anchor)]
+                        value = parse_party([_without_logo(_heading_text(top, anchor), name)]
                                             + _column_block(lines, top.index, anchor, label_cells))
                         return {"value": value, "confidence": _named_twice(value, top.conf),
                                 "source_label": "(name above 'Authorised Signatory')", "source_text": anchor.text,

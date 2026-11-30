@@ -120,6 +120,8 @@ def closest_word(token, words):
         return None
     if len(low) <= 4 and low.isalpha():
         return None  # a short word of letters only: often a real word or name
+    if low.strip("0123456789") in words:
+        return None  # a common word with a figure beside it ('Sector5', 'TRADERS2'): the figure is printed there
     limit = _limit(len(low))
     found = []
     for key, word in words.items():
