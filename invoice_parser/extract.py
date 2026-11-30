@@ -16,7 +16,7 @@ Strategy (no training needed):
 """
 import re
 from collections import namedtuple
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from rapidfuzz import fuzz
 from rapidfuzz.distance import Levenshtein
@@ -27,6 +27,8 @@ from .matcher import Match, normalize_label
 from .schema import ALONE_ONLY, PARTY_FIELDS
 
 REQUIRED_FIELDS = ("invoice_number", "invoice_date", "seller", "total")
+_GLUED_RE = re.compile(r"([A-Za-z][A-Za-z ]*[A-Za-z]{2})(\d[\d.,]*\S{0,4})")  # 'Total Amount After Tax45210.00'
+_NIL_TAX_RE = re.compile(r"(?i)\btax\s*amount\s*\(\s*in\s*words\s*\)\s*:?\s*(?:inr\s*)?nil\b")
 
 # A label is up to ~40 characters of words, digits and punctuation, ending in a colon.
 _LABEL_SEG_RE = re.compile(r"([A-Za-z][A-Za-z0-9 .#/()&'%@\-]{1,40}?)\s*:")
@@ -81,7 +83,14 @@ _MESSRS_RE = re.compile(r"(?i)^\s*(?:m\s*/\s*s|messrs)\s*[.:][\s.:_…-]*(.*)$")
 # very short labels that are only trusted with a colon (OCR noise often produces "po", "to" ...)
 _NON_COLON_SKIP = {"po"}
 # "for Kavya Infotech" printed above "Authorised Signatory"
-_SIGNATURE_RE = re.compile(r"(?i)^\s*for\s+(?:and\s+on\s+behalf\s+of\s+)?(.{3,80}?)\s*[.:]?\s*$")
+_SIGNATURE_RE = re.compile(r"(?i)^\s*for\s*[:.]?\s+(?:and\s+on\s+behalf\s+of\s+)?(.{3,80}?)\s*[.:]?\s*$")
+_MISREAD_FOR_RE = re.compile(r"(?i)^\s*(?:for|tor|fer|far|fot)\s*[:.]?\s+(.{3,80}?)\s*[.:]?\s*$")
+# what follows "Supplier" / "Buyer" in the name of another box: "Supplier Invoice No. & Date."
+_OTHER_BOX_RE = re.compile(r"(?i)^((invoice|inv|bill|ref|reference|order|challan)\b|(code|gst\w*|id|no|date)\W*(\d|$))")
+# a party's name is never the line with its state ("Haryana, Code : 06")
+_STATE_LINE_RE = re.compile(r"(?i)^\W*(state\s*(name|code|:|\W*$)|[a-z &]+,\s*code\b)")  # not 'State Bank of ...'
+# labels of a bill book's next column that a name runs into ("Kavya Infotech Transport Name")
+_NEXT_LABEL_RE = re.compile(r"(?i)\s+(transport(er)?\s*name|vehicle\s*no|place\s*of\s*supply|g\.?\s*r\.?\s*no)\b.*$")
 
 
 @dataclass
@@ -128,6 +137,9 @@ def _cell_number(text):
     s = s.strip(" |_.,;:!'\"`~")  # OCR leaves border bits on numbers: "2,50,000.00_", "22,500.00,"
     if not s or "%" in s or not _CELL_NUMBER_RE.match(s):
         return None
+    if len(re.findall(r"[.,]\d{2}(?=\s|$|\))", s)) > 1:
+        return None  # "1,20,000.00 21,600.00 21,600.00": a row of amounts, not one number
+    s = re.sub(r"(?<=[.,]\d{3}) (?=\d{2}$)", ".", s)  # "12.345 67": the point before the paise not read
     return nz.parse_amount(s)
 
 
@@ -197,6 +209,17 @@ def split_segments(text, matcher):
     return [(label, value, mt) for label, value, mt in segs]
 
 
+def _component_value(rest, cells):
+    """What follows CGST / SGST / IGST in its row, up to the next component: in the small table
+    'CGST 9% | SGST 9% | IGST | Total Before GST | 5,000.00' that amount is nobody's tax."""
+    parts = [rest]
+    for cell in cells:
+        if _TAX_COMPONENT_RE.search(cell):
+            break
+        parts.append(cell)
+    return " ".join(parts).strip()
+
+
 def collect_candidates(lines, matcher, skip_lines=()):
     """Return (candidates, label line indexes, (line, column) label positions, total-line indexes)."""
     cands, label_lines, label_cells = [], set(), set()
@@ -234,10 +257,15 @@ def collect_candidates(lines, matcher, skip_lines=()):
                 component = None if found else _TAX_COMPONENT_RE.search(cell)
                 if component and "gstin" not in cell.lower():
                     # "Add : CGST @ 9 %  3,805.93" (bill books): the tax line, its amount ends the row
-                    value = " ".join([cell[component.end():]] + cells[k + 1:]).strip()
+                    value = _component_value(cell[component.end():], cells[k + 1:])
                     add(Match("tax", 1.0, "exact", component.group(1).lower()), component.group(1).upper(),
                         value, ln, k, False, 0.9)
             else:
+                glued = _GLUED_RE.fullmatch(cell)
+                if glued:
+                    mt = matcher.match(glued.group(1), semantic=False)
+                    if mt and mt.method == "exact" and mt.field in TOTAL_FIELDS:
+                        cell = f"{glued.group(1)} {glued.group(2)}"
                 words = cell.split()
                 for n in range(min(4, len(words)), 0, -1):
                     label = " ".join(words[:n])
@@ -253,6 +281,8 @@ def collect_candidates(lines, matcher, skip_lines=()):
                         mt = None  # "No." is a label when a number (or nothing) follows, not "No. of boxes"
                     if mt and normalize_label(label) == "no" and under_titles:
                         mt = None  # the 'No.' of 'Sl / No.': the serial numbers below it are not the invoice's
+                    if mt and mt.field in PARTY_FIELDS and _OTHER_BOX_RE.match(" ".join(words[n:])):
+                        mt = None  # "Supplier Invoice No. & Date.": the name of another box, not the supplier
                     # a misread label on a photo ('Involce No. | 15') counts when it is the whole cell and a
                     # number follows in the next one
                     misread = (mt is not None and mt.method == "fuzzy" and mt.score >= 0.9 and n == len(words)
@@ -261,7 +291,9 @@ def collect_candidates(lines, matcher, skip_lines=()):
                         rest = " ".join(words[n:])
                         if re.fullmatch(r"\(.*\)", rest):  # "Buyer (Bill to)": the brackets belong to the label
                             label, rest = f"{label} {rest}", ""
-                        if mt.field in TOTAL_FIELDS:  # "Total | 1 NOS | 2,95,000.00": the amount ends the row
+                        if _TAX_COMPONENT_RE.search(label):
+                            value = _component_value(rest, cells[k + 1:])
+                        elif mt.field in TOTAL_FIELDS:  # "Total | 1 NOS | 2,95,000.00": the amount ends the row
                             value = " ".join([rest] + cells[k + 1:]).strip()
                         elif mt.field in PARTY_FIELDS and not re.search(r"[A-Za-z]{2,}", next_value):
                             # "Buyer (Bill to) | 4500012345": a number in the next box belongs to that box
@@ -280,7 +312,7 @@ def collect_candidates(lines, matcher, skip_lines=()):
                     component = _TAX_COMPONENT_RE.search(cell)
                     if component and "gstin" not in cell.lower():
                         # "Output CGST 9%": a tax line whose amount sits at the end of the row
-                        value = " ".join([cell[component.end():]] + cells[k + 1:]).strip()
+                        value = _component_value(cell[component.end():], cells[k + 1:])
                         add(Match("tax", 1.0, "exact", component.group(1).lower()), component.group(1).upper(),
                             value, ln, k, False, 0.9)
     totals_lines = {c.line_idx for c in cands if c.field in TOTAL_FIELDS}
@@ -327,6 +359,26 @@ def _summary_table_candidates(lines, matcher):
                                    ln.conf, ln.text, True, ln.cell_boxes.index(cell)))
         used.update({ln.index, lines[header_idx].index})
     return cands, used
+
+
+def _hsn_summary_lines(lines):
+    """The tax summary printed under the invoice (Tally): 'HSN/SAC | Taxable Value | IGST Rate | Amount |
+    Total' and its rows, up to 'Tax Amount (in words)'. Its 'Total' row holds the taxable value and the tax,
+    not the invoice's total. Only when the total itself was printed above it ('Amount Chargeable')."""
+    out, inside, chargeable = set(), None, False
+    for ln in lines:
+        if inside is not None and (ln.page != inside or re.match(r"(?i)\W*tax\s*amount\s*\(", ln.text)
+                                   or _starts_with_any(ln.text, ("declaration", "for "))):
+            inside = None
+        if inside is not None:
+            out.add(ln.index)
+        elif re.search(r"(?i)\bamount\s+charg", ln.text):  # 'Chargeabie' on a photo
+            chargeable = True
+        elif (chargeable and re.search(r"(?i)\bhsn", ln.text) and re.search(r"(?i)\btaxable\b", ln.text)
+              and not re.search(r"(?i)description|particulars|quantity|\bqty", ln.text)):
+            inside = ln.page
+            out.add(ln.index)
+    return out
 
 
 # --- scalar fields ---------------------------------------------------------------------
@@ -471,22 +523,30 @@ def _resolve(c, lines, label_lines, kind, day_first=None, label_cells=frozenset(
     return None, 1.0
 
 
+def _written_date(text, day_first):
+    """A date that belongs to a 'Date' label, also as it is written by hand."""
+    value = nz.find_date(text, day_first)
+    if value is None:  # written in boxes or with strokes: "11 | 09 | 2026", "10 9 26"
+        joined = re.sub(r"\b(\d{1,2})\s*[|/ ]\s*(\d{1,2})\s*[|/ ]\s*((?:19|20)?\d{2})\b", r"\1/\2/\3", text)
+        value = nz.find_date(joined, day_first) if joined != text else None
+    if value is None:  # '782026': 7-8-2026 with the strokes between the parts not read
+        m = re.search(r"(?<!\d)(\d{2}|\d{4})((?:19|20)\d\d)(?!\d)", text)
+        if m:
+            dm = m.group(1)
+            value = nz.find_date(f"{dm[:len(dm) // 2]}/{dm[len(dm) // 2:]}/{m.group(2)}", day_first)
+    return value
+
+
 def _parse_value(c, lines, label_lines, kind, day_first, text, penalty, last=True):
     if kind == "ident":
         value = _first_identifier(text)
     elif kind == "date":
-        value = nz.find_date(text, day_first)
-        if value is None:  # written in boxes or with strokes: "11 | 09 | 2026", "10 9 26"
-            joined = re.sub(r"\b(\d{1,2})\s*[|/ ]\s*(\d{1,2})\s*[|/ ]\s*((?:19|20)?\d{2})\b", r"\1/\2/\3", text)
-            value = nz.find_date(joined, day_first) if joined != text else None
-        if value is None:  # '992026': 9-9-2026 with the strokes between the parts not read
-            m = re.search(r"(?<!\d)(\d{2}|\d{4})((?:19|20)\d\d)(?!\d)", text)
-            if m:
-                dm = m.group(1)
-                value = nz.find_date(f"{dm[:len(dm) // 2]}/{dm[len(dm) // 2:]}/{m.group(2)}", day_first)
+        value = _written_date(text, day_first)
     elif kind == "amount":
         text = _QTY_UNIT_RE.sub(" ", text)  # "Total | 1 NOS | 2,95,000.00": the quantity is not money
         text = _PHONE_NUMBER_RE.sub(" ", text)  # "Tax Invoice  Mob.:9000012345": a phone number is not money
+        # rupees and paise with a stroke between them: '4520=00', '4520t=00' (never the '00' alone)
+        text = re.sub(r"(?<=\d)[A-Za-z|/]?=(\d{2})(?!\d)", r".\1", text)
         value = _cell_number(text)
         if value is None:
             value = _last_amount(text)
@@ -544,11 +604,24 @@ def _header_date(lines, day_first):
             continue
         above = lines[k - 1] if k and lines[k - 1].page == 0 else None
         for cell in ln.cell_boxes:
+            # written a little above its label: 'Date' starts lower, just left of it
+            beside = next((c.text for near in lines[max(0, k - 1): k + 2] if near.page == 0
+                           and min(near.y1, ln.y1) > max(near.y0, ln.y0) for c in near.cell_boxes
+                           if -0.02 <= cell.x0 - c.x1 <= 0.1 and re.fullmatch(r"(?i)(invoice\s+)?dated?\W*", c.text)), None)
+            iso = _written_date(cell.text, day_first) if beside else None
+            if iso:
+                return {"value": iso, "confidence": round(0.9 * ln.conf, 3), "source_label": beside.strip(" .:"),
+                        "source_text": ln.text, "page": 1}
             iso = nz.find_date(cell.text, day_first)
             if not iso or len(nz.strip_dates(cell.text).strip(" .,:-")) > 2:
                 continue
-            over = [a.text for a in (above.cell_boxes if above else ()) if a.x0 < cell.x1 and cell.x0 < a.x1]
-            if any(_OTHER_DATE_RE.search(t) for t in over):
+            # the words right above the date: in 'e-Way Bill No. Dated', read as one box, only 'Dated'
+            over = " ".join(t for a in (above.cell_boxes if above else ())
+                            for t, x0, x1 in (a.words or [(a.text, a.x0, a.x1)]) if x0 < cell.x1 and cell.x0 < x1)
+            if re.fullmatch(r"(?i)\W*dated?\W*", over) and re.search(r"(?i)\binvoice\s*no", above.text):
+                return {"value": iso, "confidence": round(0.9 * min(ln.conf, above.conf), 3),
+                        "source_label": over.strip(" .:"), "source_text": ln.text, "page": 1}
+            if _OTHER_DATE_RE.search(over):
                 continue
             return {"value": iso, "confidence": round(0.5 * ln.conf, 3),
                     "source_label": "(first date at the top of the page)", "source_text": ln.text, "page": 1}
@@ -572,11 +645,21 @@ def _total_above_grand_total(cands, lines, label_lines, label_cells, total):
 
 def _tax(cands, lines, label_lines, label_cells=frozenset()):
     """Use CGST+SGST (or IGST) components when they are listed separately, otherwise the tax line."""
-    comps = {}
+    comps, places = {}, {}
     for c in cands:
         component = _TAX_COMPONENT_RE.search(c.label) if c.field == "tax" else None
         if component:
             comps.setdefault(component.group(1).lower(), c)
+            places.setdefault(component.group(1).lower(), []).append(c)
+    if len(places.get("cgst", ())) > 1 and len(places.get("sgst", ())) > 1:
+        # printed in two places (a small table and the totals): CGST and SGST are equal, so when the first
+        # two figures are not, a pair that is (handwriting read well in one place only)
+        read = {name: [(c, _resolve(c, lines, label_lines, "amount", label_cells=label_cells)[0]) for c in places[name]]
+                for name in ("cgst", "sgst")}
+        if read["cgst"][0][1] != read["sgst"][0][1]:
+            pair = next(((a, b) for a, x in read["cgst"] for b, y in read["sgst"] if x and x == y), None)
+            if pair:
+                comps = {"cgst": pair[0], "sgst": pair[1]}
     if len(comps) >= 2:
         values, confs, labels = [], [], []
         for c in comps.values():
@@ -585,6 +668,11 @@ def _tax(cands, lines, label_lines, label_cells=frozenset()):
                 values.append(value)
                 confs.append(min(1.0, c.score * c.ocr_conf * penalty))
                 labels.append(c.label)
+        if len(values) == 1 and {"cgst", "sgst"} <= set(comps) and not re.search(r"(?i)igst", labels[0]):
+            # the other half not readable: it is equal (_reconcile_amounts adds it when the total agrees)
+            half = _TAX_COMPONENT_RE.search(labels[0]).group(1).upper()
+            return {"value": values[0], "confidence": round(confs[0], 3), "source_label": labels[0],
+                    "source_text": "", "page": None, "components": {half: values[0]}}
         if len(values) >= 2:
             components = {_TAX_COMPONENT_RE.search(lbl).group(1).upper(): v for lbl, v in zip(labels, values)}
             return {"value": round(sum(values), 2), "confidence": round(min(confs), 3),
@@ -624,6 +712,8 @@ def parse_party(block):
         if tail in _LABEL_TAILS or (2 < len(tail) <= 4 and max(fuzz.ratio(tail, t) for t in ("ame", "name")) >= 66):
             name = cut.group(2)
     name = re.sub(r"^(?:Name|NAME)(?=[A-Z])", "", name)  # 'NameKavya Infotech': the label run into the name
+    name = _NEXT_LABEL_RE.sub("", name)
+    name = re.sub(r"^(?:M\s*//\s*s|M[Il1]{1,2}[i/]?s)\s+(?=[A-Z])", "M/s ", name)  # 'M//s' / 'Mlis': a misread 'M/s'
     return {
         "name": re.sub(r"\s+", " ", name).strip(" ,;|:-_~/\\") or None,
         "address": ", ".join(address) or None,
@@ -645,6 +735,8 @@ def _party(cands, field, lines, label_cells, label_lines):
     pool = sorted((c for c in cands if c.field == field), key=rank)
     for c in pool:
         block = [_value_with_following_cells(lines[c.line_idx], c, label_cells)] if c.value else []
+        if block and _STATE_LINE_RE.match(block[0]):
+            block = []  # 'Buyer (Bill to) | Haryana, Code : 06': the state of the party above, on a tilted photo
         after_gap = False
         column = _party_column(lines[c.line_idx], c, label_cells)
         i = c.line_idx + 1
@@ -679,12 +771,18 @@ def _party(cands, field, lines, label_cells, label_lines):
                 if (after_gap or is_label or (len(cs) <= 1 and i in label_lines)
                         or _starts_with_any(text, PARTY_STOP)):
                     break
+            if not block and _STATE_LINE_RE.match(text):
+                i += 1  # a tilted photo: the state of the party above ('Haryana, Code 06') beside the heading
+                continue
             if text.strip():
                 block.append(text.strip())
             i += 1
         if not block:
             continue
         value = parse_party(block)
+        if value["name"] and (_STATE_LINE_RE.match(value["name"]) or nz.find_gstin(value["name"])
+                              and not _looks_like_name(value["name"])):
+            continue  # a GSTIN or a state is not a name
         if value["name"] and not value["tax_id"]:
             value["tax_id"] = _gstin_below(lines, c, column)
         if value["name"]:
@@ -822,6 +920,81 @@ def _same_name(a, b):
     return max(fuzz.ratio(a, b), fuzz.ratio(a.translate(_LOOK_ALIKE_LETTERS), b.translate(_LOOK_ALIKE_LETTERS))) >= 85
 
 
+NAMED_TWICE = 0.93  # the seller's name in the heading and again after 'For' at the foot, with a valid GSTIN
+NAMED_TWICE_LABELS = ("(name in the heading and after 'For')", "(name above 'Authorised Signatory')")
+
+
+def _named_twice(value, conf):
+    """The confidence of a seller named in the heading and at the foot: two readings that agree."""
+    gstin = value.get("tax_id")
+    return round((NAMED_TWICE if gstin and nz.gstin_checksum_ok(gstin) else 0.85) * conf, 3)
+
+
+def _heading_text(line, anchor):
+    """The heading's text: 'M/S' printed before the name may be read as a box of its own ('M/S | OM TRADERS')."""
+    k = next((k for k, c in enumerate(line.cell_boxes) if c is anchor), 0)
+    before = line.cell_boxes[k - 1].text.strip() if k else ""
+    return f"{before} {anchor.text}" if re.fullmatch(r"(?i)m\s*/\s*s\.?", before) else anchor.text
+
+
+def _without_logo(heading, name):
+    """The heading without a logo's letters read in front of it: 'Om OM TRADERS' with 'OM TRADERS' after 'For'."""
+    m = re.fullmatch(rf"(?i)(\S{{1,3}})\s+({re.escape(name)})", heading.strip())
+    return m.group(2) if m and not re.fullmatch(r"(?i)m\W*s\.?|shri|sri|the|dr\.?|mr\.?|new", m.group(1)) else heading
+
+
+def _seller_named_twice(lines, label_cells):
+    """'For: M/S OM TRADERS' at the foot of a bill book (no 'Authorised Signatory' beside it, or cut off,
+    or misread: 'Tor ...') and the same name in the heading: the seller. Of two bills in one photo it is
+    the one the foot belongs to."""
+    top, anchor, name = _heading_named_at_the_foot(lines)
+    if top is None:
+        return None
+    value = parse_party([_without_logo(_heading_text(top, anchor), name)]
+                        + _column_block(lines, top.index, anchor, label_cells))
+    return {"value": value, "confidence": _named_twice(value, top.conf),
+            "source_label": "(name in the heading and after 'For')", "source_text": anchor.text, "page": 1}
+
+
+_TITLE_RE = re.compile(r"(?i)\W*(tax|retail|gst)\s+invoice\W*")
+
+
+def _front_bill(lines):
+    """Two bills in one photo, the top of the one behind showing above the one being read: 'Tax Invoice' is
+    printed twice, and the firm named at the foot has its heading below the second one. Only the lines from
+    there on are read (the number and date above belong to the other bill)."""
+    titles = [ln.index for ln in lines if ln.page == 0 and ln.y0 < 0.45
+              and any(_TITLE_RE.fullmatch(c.text) for c in ln.cell_boxes)]
+    top = _heading_named_at_the_foot(lines)[0] if len(titles) >= 2 else None
+    above = [t for t in titles if top is not None and t <= top.index]
+    # a few lines apart: one bill may have its title twice ('TAX INVOICE' and 'GST Invoice' below it)
+    if len(above) < 2 or above[-1] - above[0] < 4 or all(ln.conf >= 1.0 for ln in lines):
+        return lines
+    return [replace(ln, index=k) for k, ln in enumerate(lines[above[-1]:])]
+
+
+def _heading_named_at_the_foot(lines):
+    """(line, cell, name) of the heading that has the name after 'For' at the foot, or (None, None, None)."""
+    for ln in reversed(lines):
+        if ln.page == 0 and ln.y0 < 0.45:
+            break
+        for k, cell in enumerate(ln.cell_boxes):
+            # the name may be cut into the next cell: 'For: M/S | OM TRADERS'
+            text = " ".join(c.text for c in ln.cell_boxes[k:k + 2])
+            for said in (cell.text, text):
+                m = _MISREAD_FOR_RE.match(said)
+                name = m.group(1).strip(" .,:'\"`‘’“”") if m else ""
+                if len(name) < 5:
+                    continue
+                for top in lines[:40]:
+                    if top.page != 0 or top.y0 > 0.4 or top.index >= ln.index:
+                        break
+                    for anchor in top.cell_boxes:
+                        if _same_name(name, anchor.text) and _looks_like_name(anchor.text):
+                            return top, anchor, name
+    return None, None, None
+
+
 def _seller_from_signature(lines, label_cells):
     """'for Kavya Infotech' above 'Authorised Signatory' names the seller on most Indian invoices.
     The same name near the top of page 1, above the signature, gives the address and GSTIN."""
@@ -838,13 +1011,14 @@ def _seller_from_signature(lines, label_cells):
                     break
                 for anchor in top.cell_boxes:
                     if _same_name(name, anchor.text):
-                        value = parse_party([anchor.text] + _column_block(lines, top.index, anchor, label_cells))
-                        return {"value": value, "confidence": round(0.75 * top.conf, 3),
+                        value = parse_party([_heading_text(top, anchor)]
+                                            + _column_block(lines, top.index, anchor, label_cells))
+                        return {"value": value, "confidence": _named_twice(value, top.conf),
                                 "source_label": "(name above 'Authorised Signatory')", "source_text": anchor.text,
                                 "page": top.page + 1}
             value = {"name": name, "address": None, "tax_id": None, "email": None, "phone": None}
             return {"value": value, "confidence": round(0.6 * lines[i].conf, 3),
-                    "source_label": "(name above 'Authorised Signatory')", "source_text": cell.text,
+                    "source_label": "(name after 'for' at the foot)", "source_text": cell.text,
                     "page": lines[i].page + 1}
     return None
 
@@ -1037,10 +1211,24 @@ def _seller_from_letterhead(lines, label_lines=()):
                 continue
             value = parse_party([text])
             if value["name"]:
+                value["name"] = _with_next_word(lines, ln, text, value["name"])
                 return {"value": value, "confidence": round(0.45 * ln.conf, 3),
                         "source_label": "(name at the top of the page)", "source_text": ln.text,
                         "page": ln.page + 1}
     return None
+
+
+def _with_next_word(lines, ln, text, name):
+    """A heading bent by the paper's curve: its last word ('COMPANY', 'TRADERS') read as a box of the next
+    line that starts where the heading ends."""
+    box = next((c for c in ln.cell_boxes if c.text.strip(" |_-:") == text), None)
+    below = lines[ln.index + 1] if ln.index + 1 < len(lines) else None
+    if box is None or below is None or below.page != ln.page or below.y0 >= ln.y1:
+        return name
+    for cell in below.cell_boxes:
+        if abs(cell.x0 - box.x1) <= 0.015 and len(cell.text.split()) == 1 and _COMPANY_RE.fullmatch(cell.text.strip()):
+            return f"{name} {cell.text.strip()}"
+    return name
 
 
 # --- line items --------------------------------------------------------------------------
@@ -1095,8 +1283,9 @@ def _column_roles(header_line):
     for cell in header_line.cell_boxes:
         words = getattr(cell, "words", None) or []
         roles = [_column_role(w[0]) for w in words]
-        if len({r for r in roles if r != "skip"}) >= 2:
-            # titles printed close together read as one cell: 'QTY PCS. SIZE RATE'
+        named = {r for r in roles if r != "skip"}
+        if len(named) >= 2 or named and any(re.match(r"(?i)\W*(hsn|sac)\b", w[0]) for w in words):
+            # titles printed close together read as one cell: 'QTY PCS. SIZE RATE', 'HSN/SAC Quantity'
             for (text, x0, x1), role in zip(words, roles):
                 columns.append((role, _Span(text, x0, x1)))
             continue
@@ -1213,6 +1402,11 @@ def _split_cell(cell, columns):
     return parts
 
 
+def _has_amount(line, columns):
+    return any(role in ("amount", "gross") and _column_number(text, role) is not None
+               for cell in line.cell_boxes for role, text in _split_cell(cell, columns))
+
+
 def _line_items(lines, stop_lines):
     header_idx = next((i for i, ln in enumerate(lines) if is_table_header(ln)), None)
     if header_idx is None:
@@ -1268,7 +1462,8 @@ def _line_items(lines, stop_lines):
             continue  # "Output CGST 9%" rows inside the table are tax, not items
         prev = rows[-1][1] if rows and rows[-1][0] == "row" else None
         if prev is not None and prev.page == ln.page and (
-                min(prev.y1, ln.y1) - max(prev.y0, ln.y0) >= 0.5 * min(prev.y1 - prev.y0, ln.y1 - ln.y0)):
+                min(prev.y1, ln.y1) - max(prev.y0, ln.y0) >= 0.5 * min(prev.y1 - prev.y0, ln.y1 - ln.y0)
+                and not (_has_amount(prev, columns) and _has_amount(ln, columns))):  # two rows close together
             # handwriting of one row on two baselines ('3) Bathroom ... 2' and '230  460.')
             rows[-1] = ("row", Line(prev.index, prev.page, f"{prev.text}  {ln.text}", min(prev.y0, ln.y0),
                                     max(prev.y1, ln.y1), min(prev.conf, ln.conf), prev.gap_before,
@@ -1309,6 +1504,9 @@ def _line_items(lines, stop_lines):
             row["quantity"], row["unit_price"] = _qty_rate_from_text(ln.text, amount, row["quantity"],
                                                                      row["unit_price"])
         rate = row["unit_price"]
+        if (amount is not None and rate and row["quantity"] and rate == int(rate)
+                and abs(row["quantity"] * rate / 100 - amount) <= 0.01 < abs(row["quantity"] * rate - amount)):
+            rate = row["unit_price"] = rate / 100  # the decimal point not read: '17 50' for 17.50
         if row["quantity"] == 0:
             row["quantity"] = None  # a quantity of 0 with an amount: a circled '①' read as '0'
         if amount is None and rate and row["quantity"]:
@@ -1356,6 +1554,8 @@ def _gst_checks(fields):
         if gstin and nz.GSTIN_RE.fullmatch(gstin):
             out[check] = nz.gstin_checksum_ok(gstin)
             gstins[check] = gstin
+        elif gstin and re.fullmatch(r"(?=(?:\D*\d){5})(?=(?:\d*[A-Z]){5})[0-9A-Z]{15}", gstin):
+            out[check] = False  # 15 letters and figures, some of them misread ('0SBKX...' for '09BKX...')
     components = (fields.get("tax") or {}).get("components") or {}
     if "CGST" in components and "SGST" in components:
         out["cgst_equals_sgst"] = abs(components["CGST"] - components["SGST"]) <= 0.05
@@ -1399,28 +1599,94 @@ def overall_confidence(fields):
     return round(sum(confs) / len(REQUIRED_FIELDS), 3) if confs else 0.0
 
 
-AMOUNTS_ADD_UP = 0.9      # subtotal + tax = total, all three read from the page
+AMOUNTS_ADD_UP = 0.9      # subtotal + tax = total, all three read from the page (or put right and proven)
 AMOUNTS_CONFIRMED = 0.95  # ... and the line items add up to the subtotal too (or the words give the total)
+# a figure worked out by the app, not read beside its own label
+_WORKED_OUT = ("(", "Line items", "Taxable value + tax", "Amount in words")
+_READ_AS_RE = re.compile(r"\(corrected, read (-?[\d,]+\.\d\d)\)")
 
 
-def _confirm_amounts(fields, checks, warnings):
-    """Amounts read from the page that the invoice's own arithmetic confirms are sure, however faint
-    their handwriting was: three separate readings that add up exactly are not misread. Nothing
-    repaired or worked out by the app counts (those carry a 'Please check' warning or a label in
-    brackets), so a mended figure still sends the invoice to a person."""
-    names = ("subtotal", "tax", "total")
-    if any(fields.get(n) is None for n in names) or any("Please check" in w for w in warnings):
-        return
-    if any((fields[n].get("source_label") or "").startswith("(") for n in names):
-        return
-    in_words = checks.get("total_matches_amount_in_words") is True
-    if checks.get("subtotal_plus_tax_minus_discount_equals_total") is True:
-        floor = AMOUNTS_CONFIRMED if checks.get("line_items_sum_equals_subtotal") is True or in_words \
-            else AMOUNTS_ADD_UP
-        for n in names:
-            fields[n]["confidence"] = max(fields[n]["confidence"] or 0, floor)
-    elif in_words:
+def printed_figures(text):
+    """Every amount printed on the invoice (in figures, not in words)."""
+    return {v for v in (nz.parse_amount(m.group(0)) for m in nz.AMOUNT_RE.finditer(nz.strip_dates(text or "")))
+            if v is not None}
+
+
+def _as_read(field):
+    """True when the figure is the one read beside its label: neither put right nor worked out."""
+    label = field.get("source_label") or ""
+    return not label.startswith(_WORKED_OUT) and not _READ_AS_RE.search(label)
+
+
+def _at_gst_rate(components, base):
+    """CGST = SGST = half of a standard GST rate of the taxable value (or IGST = all of it), to a few paise
+    (each line's tax may be rounded on its own)."""
+    if not components or set(components) not in ({"CGST", "SGST"}, {"CGST", "UTGST"}, {"IGST"}):
+        return False
+    parts = len(components)
+    return any(all(abs(v - base * rate / parts) <= 0.1 for v in components.values()) for rate in GST_RATES)
+
+
+def total_confirmed(fields, checks, figures):
+    """The total is the amount in words, which is a second reading of it. A total taken from the words
+    alone needs the same figure printed somewhere on the invoice."""
+    total = fields.get("total")
+    if not total or checks.get("total_matches_amount_in_words") is not True:
+        return False
+    return total.get("source_label") != "Amount in words" or any(abs(f - total["value"]) <= 0.01 for f in figures)
+
+
+def amounts_proven(fields, checks, items, notes, figures):
+    """True when the taxable value, the tax and the total are right beyond doubt although some of them were
+    put right or worked out: they add up exactly (or to the whole rupee the total was rounded to), and each
+    of the three stands on a reading of its own:
+      the total          as read, or the same as the amount in words
+      the taxable value  as read (its paise aside), printed elsewhere, or the sum of the line items
+      the tax            as read, or exactly a standard GST rate of the taxable value
+    Three figures that are misread do not add up, so one that only fits by chance is not proven."""
+    sub, tax, total = (fields.get(k) for k in ("subtotal", "tax", "total"))
+    if not (sub and tax and total):
+        return False
+    gap = abs(sub["value"] + tax["value"] + (_amount_of(fields, "shipping") or 0)
+              - (_amount_of(fields, "discount") or 0) - total["value"])
+    mended = [w for w in notes if re.match(r"(Subtotal|Tax|CGST|SGST|IGST|UTGST) (was read as|could not be read)", w)]
+    if gap > 0.05 and (gap >= 1 or total["value"] != round(total["value"])
+                       or mended and sub["value"] == int(sub["value"])):
+        return False  # not a round-off, or the taxable value's paise may only not have been read
+    if not (_as_read(total) or total_confirmed(fields, checks, figures)):
+        return False
+    read = _READ_AS_RE.search(sub.get("source_label") or "")
+    same_rupees = read and int(nz.parse_amount(read.group(1))) == int(sub["value"])
+    amounts = [i.get("amount") for i in items]
+    items_agree = amounts and None not in amounts and abs(sum(amounts) - sub["value"]) <= 0.05
+    printed = any(abs(f - sub["value"]) <= 0.01 for f in figures)
+    if not (_as_read(sub) or same_rupees or items_agree or printed):
+        return False
+    parts = tax.get("components") or {}
+    if abs(sum(parts.values()) - tax["value"]) <= 0.05 and _at_gst_rate(parts, sub["value"]):
+        return True  # the parts are the tax (a corrected tax may have kept the parts that were read)
+    return _as_read(tax) and all(w.startswith("Subtotal") for w in mended)
+
+
+def confirm_amounts(fields, checks, warnings, items=(), figures=frozenset()):
+    """Amounts that the invoice's own arithmetic confirms are sure, however faint their handwriting was:
+    three separate readings that add up exactly are not misread. Figures that were put right or worked out
+    count only when they are proven (amounts_proven); otherwise they still send the invoice to a person."""
+    if total_confirmed(fields, checks, figures):
         fields["total"]["confidence"] = max(fields["total"]["confidence"] or 0, AMOUNTS_CONFIRMED)
+    names = ("subtotal", "tax", "total")
+    if any(fields.get(n) is None for n in names):
+        return
+    if any("Please check" in w for w in warnings) or any(
+            (fields[n].get("source_label") or "").startswith("(") for n in names):
+        floor = AMOUNTS_ADD_UP if amounts_proven(fields, checks, items, warnings, figures) else 0
+    elif checks.get("subtotal_plus_tax_minus_discount_equals_total") is True:
+        floor = AMOUNTS_CONFIRMED if (checks.get("line_items_sum_equals_subtotal") is True
+                                      or checks.get("total_matches_amount_in_words") is True) else AMOUNTS_ADD_UP
+    else:
+        return
+    for n in names:
+        fields[n]["confidence"] = max(fields[n]["confidence"] or 0, floor)
 
 
 def _correct(field, new_value, why, warnings, name):
@@ -1474,6 +1740,18 @@ def _reconcile_amounts(fields, items, words_total, warnings, figures=frozenset()
             comps[wrong] = comps[right]
             tax["value"] = round(sum(comps.values()), 2)
             tax["confidence"] = round(0.9 * min(tax.get("confidence") or 0.9, 0.9), 3)
+    if len(comps) == 1 and tot is not None and base is not None and next(iter(comps)) in ("CGST", "SGST"):
+        # only one half was readable: CGST and SGST are always equal, when the total says so too
+        (read, half), = comps.items()
+        other = "SGST" if read == "CGST" else "CGST"
+        if abs(2 * half - round(tot - base - ship + disc, 2)) <= 0.05:
+            comps[other] = half
+            tax["value"] = round(2 * half, 2)
+            tax["source_label"] = "CGST + SGST"
+            warnings.append(f"{other} could not be read; {half:,.2f} was taken from {read} (they are always equal, and "
+                            f"taxable value + tax gives the total). Please check.")
+        else:
+            del comps[read]  # not two halves: the figure stays as it was read
     if (tot is not None and base is not None and "CGST" in comps and "SGST" in comps
             and abs(comps["CGST"] - comps["SGST"]) > 0.05
             and (_one_digit_apart(comps["CGST"], comps["SGST"])
@@ -1564,10 +1842,16 @@ def _gst_solve(fields, item_sum, words_total, warnings, round_off=False, ocr=Fal
     sub, tot = _amount_of(fields, "subtotal"), _amount_of(fields, "total")
     if sub is not None and tot is not None and abs(sub + sum(comps.values()) - tot) <= 0.01:
         return
+    if (sub is None and item_sum is not None and tot is not None and abs(item_sum + sum(comps.values()) - tot) < 1
+            and (len(comps) == 1 or len(set(comps.values())) == 1)):
+        return  # the line items + the tax as read give the total
     halves = "IGST" not in comps
     totals = [t for t in (tot, words_total) if t is not None]
     best = None
-    for b in {v for v in (sub, item_sum) if v}:
+    bases = {v for v in (sub, item_sum) if v}
+    # paise written in their own box read as part of the rupees ('2450 | 5' as 24505): above the total
+    bases |= {round(v / d, 2) for v in bases for d in (10, 100) if tot and v > tot and v == int(v)}
+    for b in bases:
         for rank, rate in enumerate(GST_RATES):
             options = {b}
             # with a total in whole rupees (read, or the one this rate gives), the taxable value's paise
@@ -1652,9 +1936,12 @@ def _checks(fields, items, words_total=None):
 
 def extract_invoice(lines, matcher):
     """Return the field dictionary, line items, checks and warnings for one invoice."""
+    raw_text = "\n".join(ln.text for ln in lines)
+    lines = _front_bill(lines)
     full_text = "\n".join(ln.text for ln in lines)
     day_first = nz.infer_day_first(full_text)
     table_cands, table_lines = _summary_table_candidates(lines, matcher)
+    table_lines = table_lines | _hsn_summary_lines(lines)
     cands, label_lines, label_cells, totals_lines = collect_candidates(lines, matcher, skip_lines=table_lines)
     cands += table_cands
     totals_lines |= table_lines
@@ -1676,11 +1963,14 @@ def extract_invoice(lines, matcher):
         "total": _scalar(cands, "total", lines, label_lines, "amount", prefer_last=True, label_cells=cells),
     }
 
+    if fields["tax"] is None and _NIL_TAX_RE.search(full_text):
+        fields["tax"] = {"value": 0.0, "confidence": 0.95, "source_label": "Tax Amount (in words)",
+                         "source_text": "", "page": None}
     if fields["subtotal"] is None and fields["total"] is not None:
         fields["subtotal"] = _total_above_grand_total(cands, lines, label_lines, cells, fields["total"]["value"])
     if fields["invoice_date"] is None:
         fields["invoice_date"] = _header_date(lines, day_first)
-        if fields["invoice_date"]:
+        if fields["invoice_date"] and fields["invoice_date"]["source_label"].startswith("("):
             warnings.append("Invoice date is the first date at the top of the page (its 'Date' label could "
                             "not be read): please check it.")
 
@@ -1697,6 +1987,7 @@ def extract_invoice(lines, matcher):
         buyer_tax_id = ((fields["buyer"] or {}).get("value") or {}).get("tax_id")
         inferred = None
         for rule in (lambda: _seller_from_signature(lines, label_cells),
+                     lambda: _seller_named_twice(lines, label_cells),
                      lambda: _seller_from_tax_id(lines, skip=buyer_tax_id), lambda: _infer_seller(lines)):
             found = rule()
             if found and _looks_like_name((found["value"] or {}).get("name")):
@@ -1705,6 +1996,8 @@ def extract_invoice(lines, matcher):
         if inferred:
             if not inferred["value"].get("tax_id"):
                 inferred["value"]["tax_id"] = _header_gstin(lines, inferred["value"].get("name"), skip=buyer_tax_id)
+                if inferred["source_label"] in NAMED_TWICE_LABELS:
+                    inferred["confidence"] = max(inferred["confidence"], _named_twice(inferred["value"], 0.95))
             fields["seller"] = inferred
             warnings.append("Seller was inferred (no 'Seller/Vendor' label): please check it.")
 
@@ -1726,15 +2019,15 @@ def extract_invoice(lines, matcher):
     else:
         source = fields["total"]["source_text"] if fields["total"] else ""
         iso = nz.detect_document_currency(source, full_text)
-        fields["currency"] = ({"value": iso, "confidence": 0.6, "source_label": "detected from text",
+        # a GSTIN, the rupee sign, 'Rs.' or 'Rupees' on an Indian invoice leaves no doubt
+        sure = nz.SURE_CURRENCY if iso == "INR" and nz.INDIAN_MONEY_RE.search(full_text) else 0.6
+        fields["currency"] = ({"value": iso, "confidence": sure, "source_label": "detected from text",
                                "source_text": "", "page": None} if iso else None)
 
     items, has_table = _line_items(lines, totals_lines)
     for item in items:  # 'Carrler' -> 'Carrier' (look-alike letters in handwriting)
         item["description"] = nz.fix_item_words(item.get("description"))
-    # every amount printed on the invoice (figures, not words)
-    figures = {v for v in (nz.parse_amount(m.group(0)) for m in nz.AMOUNT_RE.finditer(nz.strip_dates(full_text)))
-               if v is not None}
+    figures = printed_figures(full_text)
     _reconcile_amounts(fields, items, words_total, warnings, figures,
                        round_off=bool(re.search(r"(?i)\bround\s*-?\s*off\b|\br\s*/\s*off\b", full_text)),
                        ocr=any(ln.conf < 1.0 for ln in lines))
@@ -1744,6 +2037,11 @@ def extract_invoice(lines, matcher):
         for key in ("amount", "unit_price"):
             if items[0][key] == int(sub) and (key == "amount" or items[0]["quantity"] in (1, None)):
                 items[0][key] = sub
+    if len(items) == 1 and sub is not None and items[0]["amount"] is not None and items[0]["amount"] != sub:
+        amount, qty, rate = items[0]["amount"], items[0]["quantity"], items[0]["unit_price"]
+        if (qty and rate and abs(qty * rate - sub) <= 0.01 and _one_digit_apart(amount, sub)) or \
+                any(abs(amount / d - sub) < 0.005 for d in (10, 100)):
+            items[0]["amount"] = sub
     total, tax = _amount_of(fields, "total"), _amount_of(fields, "tax")
     if fields["subtotal"] is None and total is not None and tax is not None:
         derived = round(total - tax - (_amount_of(fields, "shipping") or 0) + (_amount_of(fields, "discount") or 0), 2)
@@ -1773,9 +2071,13 @@ def extract_invoice(lines, matcher):
                  for name, ok in checks.items() if ok is False]
     for name in REQUIRED_FIELDS:
         if fields.get(name) is None:
+            if name == "total" and any(_CONTINUED_RE.match(c.text) for ln in lines[-6:] for c in ln.cell_boxes):
+                warnings.append("The total is on the next page, which is not in this file ('continued' is printed "
+                                "at the end): add all pages of the bill together.")
+                continue
             warnings.append(f"Could not find {name.replace('_', ' ')}.")
 
-    _confirm_amounts(fields, checks, warnings)
+    confirm_amounts(fields, checks, warnings, items, figures)
     overall = overall_confidence(fields)
     return {
         "fields": fields,
@@ -1784,5 +2086,5 @@ def extract_invoice(lines, matcher):
         "warnings": warnings,
         "overall_confidence": overall,
         "date_order": "day-first" if day_first else "month-first",
-        "raw_text": full_text,
+        "raw_text": raw_text,
     }

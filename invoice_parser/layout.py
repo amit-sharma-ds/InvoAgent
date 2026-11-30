@@ -131,6 +131,23 @@ def join_paise(words):
     return [merged.get(i, w) for i, w in enumerate(words) if i not in used]
 
 
+_BOX_WORD_RE = re.compile(r"(?i)^invoice$")
+_BOX_NEXT_RE = re.compile(r"(?i)^(no|number|date|dated)[.:]*$")
+# words that belong to the box's name before 'Invoice No.' / 'Invoice Date': "Supplier Invoice No.", "Tax Invoice No."
+_BOX_NAME_WORDS = {"supplier", "suppliers", "vendor", "seller", "tax", "ref", "reference", "original", "buyer", "buyers",
+                   "our", "your", "customer", "po", "proforma", "sales", "purchase", "the", "this", "that", "on", "and",
+                   "of", "against", "per", "for", "bill", "commercial", "export", "gst", "retail", "with", "quote", "by"}
+
+
+def _starts_box(words, k):
+    """True when words[k] starts the next box: handwriting that runs up to it ('Kavya Infotech Pvt. Ltd.
+    Invoice No.') is read as one cell with the printed label. Only on OCR'd pages, near the top."""
+    if k + 1 >= len(words) or not (_BOX_WORD_RE.match(words[k].text) and _BOX_NEXT_RE.match(words[k + 1].text)):
+        return False
+    before = re.sub(r"[^a-z]", "", words[k - 1].text.lower())
+    return words[k].conf < 1.0 and words[k].page == 0 and words[k].y0 < 0.45 and before not in _BOX_NAME_WORDS
+
+
 def build_lines(pages):
     for page in pages:  # amounts split over 'Rs.' and 'P.' columns become one amount
         page.words = join_paise(page.words)
@@ -151,8 +168,8 @@ def build_lines(pages):
     for page_idx, words in groups:
         words = sorted(words, key=lambda w: w.x0)
         cell_words = [[words[0]]]
-        for a, b in zip(words, words[1:]):
-            if b.x0 - a.x1 > 2.2 * char_w:
+        for k, (a, b) in enumerate(zip(words, words[1:]), start=1):
+            if b.x0 - a.x1 > 2.2 * char_w or _starts_box(words, k):
                 cell_words.append([b])
             else:
                 cell_words[-1].append(b)

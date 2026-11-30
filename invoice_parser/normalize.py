@@ -54,12 +54,16 @@ def parse_amount(text):
     elif "," in num:
         dec = "," if num.count(",") == 1 and len(num) - num.rfind(",") - 1 in (1, 2) else None
     elif "." in num:
-        dec = "." if num.count(".") == 1 else None
+        # one point, or the thousands commas of '12,345.67' read as points ('12.345.67'): after the last
+        # point of thousands there are always three figures, never two
+        dec = "." if num.count(".") == 1 or re.fullmatch(r"\d{1,3}(?:\.\d{2,3})*\.\d{3}\.\d{2}", num) else None
     else:
         dec = None
     if dec:
         whole, frac = num.rsplit(dec, 1)
         whole = re.sub(r"[.,]", "", whole) or "0"
+        if len(frac) == 5 and 1 <= len(whole) <= 3:  # '12.34500': no money has five decimals, it is 12,345.00
+            whole, frac = whole + frac[:3], frac[3:]
         value = float(f"{whole}.{frac}")
     else:
         value = float(re.sub(r"[.,]", "", num))
@@ -308,6 +312,12 @@ def strip_contact(text):
     return s.strip(" ,;|:-")
 
 
+# a GSTIN, the rupee sign, 'Rs. 500' or the word 'Rupees': the invoice is in rupees
+INDIAN_MONEY_RE = re.compile(rf"{GSTIN_RE.pattern}|₹|\bRs\.?\s?\d|(?i:\brupees?\b)")
+SURE_CURRENCY = 0.95  # the confidence of INR when the invoice says so in one of these ways
+_UK_POSTCODE_RE = re.compile(r"\b[A-Z]{1,2}\d[A-Z\d]? \d[A-Z]{2}\b")
+
+
 def detect_document_currency(total_text, full_text):
     """Currency of a whole invoice. Explicit codes win over symbols, and Indian markers (GSTIN, ₹, Rs)
     win over a lone symbol, because OCR noise easily produces a stray '£' or '$'."""
@@ -320,9 +330,12 @@ def detect_document_currency(total_text, full_text):
     m = ISO_CODE_RE.search(full_text or "")
     if m:
         return m.group(1)
-    if GSTIN_RE.search(full_text or "") or re.search(r"₹|\bRs\.?\s?\d", full_text or ""):
+    if INDIAN_MONEY_RE.search(full_text or ""):
         return "INR"
-    return detect_currency(total_text) or detect_currency(full_text)
+    found = detect_currency(total_text) or detect_currency(full_text)
+    if not found and re.search(r"\bVAT\b", full_text or "") and _UK_POSTCODE_RE.search(full_text or ""):
+        return "GBP"
+    return found
 
 
 def detect_currency(text):

@@ -64,11 +64,11 @@
     <div class="overall">Overall confidence {{ badge(result.overall_confidence) }}</div>
   </div>
 
-  {% if result.warnings %}
-    {% set n = result.warnings | length %}
+  {% if notes.check %}
+    {% set n = notes.check | length %}
     <details class="notes">
       <summary>{{ n }} thing{{ 's' if n != 1 }} to check before you approve</summary>
-      <ul>{% for w in result.warnings %}<li>{{ w | short_note }}</li>{% endfor %}</ul>
+      <ul>{% for w in notes.check %}<li>{{ w | short_note }}</li>{% endfor %}</ul>
     </details>
   {% endif %}
 
@@ -239,12 +239,14 @@
   {% else %}
     <p class="muted">Not enough values to cross-check.</p>
   {% endif %}
+  {% for w in notes.bill %}<p class="small">On the bill: {{ w | short_note }}</p>{% endfor %}
 </section>
 
 <details class="card">
   <summary>Technical details and the raw text the parser read</summary>
   <p class="muted small">{{ result.extraction.method }} text · label matching: {{ result.extraction.label_matcher }}
     {%- if invoice and invoice.processing_ms %} · processed in {{ '%.1f' | format(invoice.processing_ms / 1000) }} s{% endif %}</p>
+  {% if notes.fixed %}<ul class="small">{% for w in notes.fixed %}<li>{{ w | short_note }}</li>{% endfor %}</ul>{% endif %}
   <pre>{{ result.raw_text }}</pre>
 </details>
 {% endblock %}

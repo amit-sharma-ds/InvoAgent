@@ -461,12 +461,23 @@ def test_first_user_from_server_settings(tmp_path, monkeypatch):
     assert auth.verify("boss", "long-enough-1", path)
 
 
-def test_scanner_page_and_folder_import(client, tmp_path):
+def test_folder_import_is_on_the_add_invoices_page(client, tmp_path, monkeypatch):
+    """No Scanner tab: the folder whose new files are imported is chosen on Add invoices (not on a web
+    server, which cannot see the PC's folders)."""
     from invoice_parser.scanner import import_folder_once
 
-    assert client.get("/scanner").status_code == 200 and "Scanner" in client.get("/dashboard").data.decode("utf-8")
-    resp = client.post("/scanner", data={"folder": str(tmp_path / "missing"), "enabled": "1"})
+    old = client.get("/scanner")
+    assert old.status_code == 302 and old.headers["Location"].endswith("/upload")
+    page = client.get("/upload").data.decode("utf-8")
+    assert ">Scanner" not in page and "Scanner\n" not in page and "curl -u" not in page
+    assert 'action="/upload/folder"' in page and 'id="folder-import"' in page
+    resp = client.post("/upload/folder", data={"folder": str(tmp_path / "missing"), "enabled": "1"})
     assert resp.status_code == 302 and app_module.load_settings().get("scan_folder_on") is not True
+    monkeypatch.setenv("RENDER", "true")
+    assert 'id="folder-import"' not in client.get("/upload").data.decode("utf-8")
+    client.post("/upload/folder", data={"folder": str(tmp_path), "enabled": "1"})
+    assert app_module.load_settings().get("scan_folder_on") is not True
+    monkeypatch.delenv("RENDER")
     (tmp_path / "scan-001.pdf").write_bytes(_to_pdf(_colon_layout) + b"%scanner")
     (tmp_path / "notes.txt").write_text("not an invoice")
     store = app_module.stores["live"]
@@ -475,9 +486,22 @@ def test_scanner_page_and_folder_import(client, tmp_path):
     _drain_queue()
     _, rows = store.search(q="scan-001")
     assert rows and rows[0]["status"] == "done" and rows[0]["invoice_number"] == "INV-2024-0042"
-    assert client.post("/scanner", data={"folder": str(tmp_path), "enabled": "1"}).status_code == 302
+    assert client.post("/upload/folder", data={"folder": str(tmp_path), "enabled": "1"}).status_code == 302
     assert app_module.load_settings()["scan_folder_on"] is True
-    client.post("/scanner", data={"folder": str(tmp_path)})  # switched off again
+    assert "1 imported" in " ".join(client.get("/upload").data.decode("utf-8").split())
+    client.post("/upload/folder", data={"folder": str(tmp_path)})  # switched off again
+    assert app_module.load_settings()["scan_folder_on"] is False
+
+
+def test_the_lists_have_one_status_filter(client):
+    """Invoices: one status choice (pending / approved / rejected). The Review queue is already the list of
+    what needs review, so it has no tick box for that; the Dashboard's 'failed' still opens its list."""
+    page = client.get("/invoices").data.decode("utf-8")
+    assert '<select name="rstatus"' in page and '<select name="status"' not in page
+    assert "Any review status" not in page and "Needs review only" in page
+    queue = client.get("/invoices?review=1").data.decode("utf-8")
+    assert "Needs review only" not in queue and '<input type="hidden" name="review" value="1">' in queue
+    assert '<input type="hidden" name="status" value="failed">' in client.get("/invoices?status=failed").data.decode("utf-8")
 
 
 def _upload_to(client, data, name, company):

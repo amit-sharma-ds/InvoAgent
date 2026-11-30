@@ -441,6 +441,12 @@ class MongoInvoiceStore:
                     pairs.append((doc[f"{role}_tax_id"], doc[f"{role}_name"]))
         return _most_common_names(pairs)
 
+    def seller_numbers(self, tax_id):
+        """The invoice numbers of a seller's saved invoices (rejected ones left out)."""
+        return [doc["invoice_number"] for doc in self.invoices.find(
+            {"seller_tax_id": tax_id, "status": "done", "review_status": {"$ne": "rejected"},
+             "invoice_number": {"$ne": None}}, {"invoice_number": 1})]
+
     def batch_summary(self, batch_id):
         batch = self.batches.find_one({"id": batch_id}, {"_id": 0})
         if not batch:

@@ -46,6 +46,7 @@ FIELD_SYNONYMS = {
         "subtotal", "sub total", "net amount", "taxable amount", "taxable value",
         "amount before tax", "total before tax", "net total", "total excluding tax",
         "total amount before tax", "total value before tax",
+        "total before gst", "amount before gst", "total amount before gst",
         "base amount", "net worth", "total net worth", "net value", "total net",
     ],
     "tax": [
@@ -60,6 +61,8 @@ FIELD_SYNONYMS = {
         "shipping and handling", "shipping handling", "freight", "freight charges", "freight charge",
         "delivery charges", "delivery charge", "delivery fee", "postage", "postage and packing",
         "carriage", "courier charges", "transport charges", "transportation charges",
+        "transport exp", "transport expense", "transport expenses", "transportation expenses",
+        "freight expenses", "freight outward", "cartage", "cartage charges",
         "packing and forwarding", "packing forwarding charges", "handling charges",
     ],
     "total": [

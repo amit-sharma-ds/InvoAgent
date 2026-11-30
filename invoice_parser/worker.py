@@ -13,7 +13,7 @@ import time
 from . import config
 from .companies import auto_company
 from .pipeline import get_parser
-from .storage import known_party_names
+from .storage import use_known
 
 log = logging.getLogger(__name__)
 
@@ -73,10 +73,10 @@ class BatchWorker:
             result = self.parser.parse_bytes(job["file_name"], data)
             result["invoice_id"] = job["id"]
             if hasattr(self.store, "approved_party_names"):
-                try:  # a misread party name -> the name approved before for its GSTIN
-                    known_party_names(result, self.store)
+                try:  # the names, GSTINs and number series the app already knows
+                    use_known(result, self.store)
                 except Exception:
-                    log.exception("Could not look up known party names")
+                    log.exception("Could not look up what is already known")
             self.store.save_result(job["id"], result, int((time.perf_counter() - started) * 1000))
             if hasattr(self.store, "company_names"):
                 try:  # uploaded without a company: the known company the invoice names

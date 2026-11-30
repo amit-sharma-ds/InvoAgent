@@ -320,7 +320,7 @@ def test_a_party_approved_before_no_longer_sends_the_invoice_to_review(tmp_path)
 
 
 def test_amounts_that_add_up_are_sure_unless_the_app_mended_them():
-    from invoice_parser.extract import _confirm_amounts
+    from invoice_parser.extract import confirm_amounts
 
     def amounts(label="Total"):
         return {"subtotal": {"value": 100.0, "confidence": 0.5, "source_label": "Subtotal"},
@@ -328,19 +328,19 @@ def test_amounts_that_add_up_are_sure_unless_the_app_mended_them():
                 "total": {"value": 118.0, "confidence": 0.7, "source_label": label}}
     adds_up = {"subtotal_plus_tax_minus_discount_equals_total": True}
     f = amounts()
-    _confirm_amounts(f, adds_up, [])
+    confirm_amounts(f, adds_up, [])
     assert [f[k]["confidence"] for k in ("subtotal", "tax", "total")] == [0.9, 0.9, 0.9]
     f = amounts()
-    _confirm_amounts(f, {**adds_up, "line_items_sum_equals_subtotal": True}, [])
+    confirm_amounts(f, {**adds_up, "line_items_sum_equals_subtotal": True}, [])
     assert f["tax"]["confidence"] == 0.95
     f = amounts()  # a figure the app mended: a person still checks it
-    _confirm_amounts(f, {**adds_up, "line_items_sum_equals_subtotal": True}, ["Tax was read as 1.00 and set to 18.00: x. Please check."])
+    confirm_amounts(f, {**adds_up, "line_items_sum_equals_subtotal": True}, ["Tax was read as 1.00 and set to 18.00: x. Please check."])
     assert f["tax"]["confidence"] == 0.6
     f = amounts("(total - tax, matches line items)")  # worked out, not read
-    _confirm_amounts(f, adds_up, [])
+    confirm_amounts(f, adds_up, [])
     assert f["total"]["confidence"] == 0.7
     f = amounts()
-    _confirm_amounts(f, {"subtotal_plus_tax_minus_discount_equals_total": False, "total_matches_amount_in_words": True}, [])
+    confirm_amounts(f, {"subtotal_plus_tax_minus_discount_equals_total": False, "total_matches_amount_in_words": True}, [])
     assert (f["total"]["confidence"], f["tax"]["confidence"]) == (0.95, 0.6)
 
 

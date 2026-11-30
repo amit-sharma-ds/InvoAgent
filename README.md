@@ -62,8 +62,8 @@ Every page has a **left sidebar** with one tab per job, so new features always g
 | **Dashboard** (start page) | Counts of all invoices (need review, approved, rejected, possible duplicates, failed); total value, purchases (bills the company pays), sales (bills it raises), net, GST payable / to claim and companies at the top; purchases and sales by month, company-wise, project-wise, top suppliers and customers; for all or one company, all or one project, per currency, for the last 12 months, this / last financial year (Apr-Mar) or all years. Hover a bar for the numbers; "Show as a table" lists them; the recent invoices below |
 | **Projects** (on the Dashboard) | A bill can be put in a project: on the Add invoices page (for the whole upload, offered again next time), on the invoice page, or for the bills selected in the Invoices list (**Set project**). One project can run in several of your companies. The Dashboard's **Project-wise** part shows each project's sales, purchases and **margin, all without GST** (GST is passed on or claimed back); a bill whose GST was not found counts with its whole total and the table says so. Choose a project at the top to see only its bills. With all companies shown, a bill from one of your companies to another is left out (the money stays inside the group; the page says how many), so a project's margin is the client's payment minus the outside suppliers' bills; each company's own books (one company chosen on the Dashboard) still count it as the seller's sale and the buyer's purchase |
 | **Companies** | **Your companies** (typed once, with their GSTINs if wanted): a bill where one of them is the seller is a sale, where it is the buyer a purchase (a bill from one of them to another is the seller's sale), and every invoice goes into the folder of the company it names. One folder per company: invoices, purchases, sales, the company's own GSTIN (typed, or found from its invoices), and Open / Dashboard / Data sheet / Files (ZIP) |
-| **Add invoices** | One place for everything: pick the company, then drop or choose PDFs, photos, a ZIP or a whole folder, take photos with the phone camera, or paste a copied picture (Ctrl+V, read straight away). The files are listed (thumbnail, size, remove) before they are sent with a progress bar; one invoice opens at once, more go to a background batch |
-| **Invoices** | Search and filter all invoices (company, project, status, review status, needs review), move the selected ones to a company or a project, Excel / CSV export |
+| **Add invoices** | One place for everything: pick the company, then drop or choose PDFs, photos, a ZIP or a whole folder, take photos with the phone camera, or paste a copied picture (Ctrl+V, read straight away). The files are listed (thumbnail, size, remove) before they are sent with a progress bar; one invoice opens at once, more go to a background batch. On a PC (not on a web server) the new files of a folder, such as an office scanner's, can be imported by themselves: give the folder's path; each file then moves to its `imported` folder |
+| **Invoices** | Search and filter all invoices (company, project, status, needs review), move the selected ones to a company or a project, Excel / CSV export |
 | **Review queue** | Only the invoices a person must check: low confidence, failed checks, missing fields or a possible duplicate |
 | **Data sheet** | Spreadsheet view of all invoices and line items, sort, filter, totals per currency, Excel / CSV. **N items** in an invoice's row shows its line items in a side panel |
 | **Vendors** | Every seller with GSTIN, invoice count, total billed and last invoice date |
@@ -78,9 +78,11 @@ table). The Invoices list and the Data sheet show their main columns; **Show all
 wide table also has a scroll bar above it, so it scrolls sideways without going down to its end.
 
 An invoice page shows the invoice details, amounts, seller and buyer as short labelled lists; a value the app
-is not sure of has a **check** mark (where it was read from shows on the value). The notes on what to check
-(a value worked out or corrected, a field not found) are folded into one line, **N things to check before you
-approve**. **Show line items** opens the items in a side panel. How the file was read (text, label matching,
+is not sure of has a **check** mark (where it was read from shows on the value). Only what nothing on the
+invoice proves is asked (a field not found, a check that fails, a value worked out on its own): it is folded
+into one line, **N things to check before you approve**. A value that was put right *and* is proven asks
+nothing (see **Proven values** below); what was put right is listed under **Technical details**, and a fact
+about the bill itself (the wrong type of GST) under **Cross-checks**. **Show line items** opens the items in a side panel. How the file was read (text, label matching,
 time taken) is under **Technical details** at the end.
 
 **Deleting:** the invoice page has a **Delete** button, and the Invoices list has check boxes with
@@ -115,6 +117,17 @@ being processed at that moment is not deleted.
      22,600 instead of 22,500. CGST must equal SGST, and total (confirmed by the amount in words) − taxable
      value = 45,000, so it is corrected and a warning says so. A value is only changed when the rest of the
      invoice proves it **and** the difference is a single digit; a real mistake on the invoice still fails its check,
+   - **Proven values** ask for nobody. Amounts that were put right count as proven only when taxable value +
+     tax = total exactly (or to the rupee the total was rounded to) **and** each of the three stands on a
+     reading of its own: the total as read or the same as the amount in words; the taxable value as read (its
+     paise aside), printed elsewhere or the sum of the line items; the tax as read or exactly a standard GST
+     rate. A party is certain when its name is printed twice (in the heading and after *For* at the foot) or
+     is known for its GSTIN. Anything else still goes to a person, and CGST that is not SGST, or a total that
+     is not the amount in words, always does,
+   - **What the app knows**: your companies' names by their GSTIN (also when a few of its characters were
+     misread in handwriting), names approved before (only for a name that was *not* read well, so a name
+     approved by mistake never replaces a clear one), and a seller's number series (`VIN/2026-27/023`, its
+     first letter cut off by the photo, is `KVIN/2026-27/023` when two other invoices of that seller start so),
    - **GSTIN check digit** for seller and buyer (OCR mistakes such as `O`/`0` are repaired only when the check digit then fits),
    - **CGST = SGST**, and CGST+SGST for the same state vs IGST for different states (first two GSTIN digits);
      the warning names both states ("the seller is in Uttar Pradesh (09) and the buyer in Haryana (06), so
@@ -305,7 +318,8 @@ description, quantity, unit_price, amount`.
 - **Search and filters:** invoice no, seller, buyer, GSTIN or file name; company; project; status; "needs review
   only"; batch. The `company` and `project` columns are in the table and the exports.
 - **Needs review:** an invoice is flagged when overall confidence is below 0.8, a required field
-  (number, date, seller, total) is missing, or the totals or line items do not add up. Flagged rows are highlighted.
+  (number, date, seller, total) is missing, the totals or line items do not add up, CGST is not SGST, or the total
+  is not the amount in words. Flagged rows are highlighted.
 - **Exports, viewed first:** *Data sheet* (Invoices page, a company folder, a finished batch) opens the
   Data sheet with the same filters; its *Download* menu gives Excel (two sheets, real date cells), *Invoices CSV*
   and *Line items CSV* (UTF-8, opens correctly in Excel).
@@ -585,7 +599,8 @@ invoice_parser/
   normalize.py              amounts, amount in words, dates, GSTIN check digit + OCR repair, currency
   companies.py              company folders, your companies, purchase / sale side, projects, dashboard figures
   file_view.py              the original file's pages as pictures for the View page (PDFs and photos)
-  settings.py               settings changed in the app (scanner folder)
+  notes.py                  which notes need a person (check / put right and proven / about the bill)
+  settings.py               settings changed in the app (the folder to import from)
 templates/, static/         Plain HTML, CSS and JS pages
 scripts/import_folder.py          bulk import of a folder (thousands of files)
 scripts/move_to_mongodb.py        copy a PC's SQLite invoices into MongoDB
@@ -617,6 +632,13 @@ Real invoices often leave out the labels a parser would look for. These cases ar
 | `Shipping`, `Freight`, `Delivery charges`, `Packing and forwarding` | Own `shipping` column, included in the totals check |
 | `Order ID : MX-2012-...` | Stored as the order / PO number |
 | `Total  1 NOS  2,95,000.00` (Tally prints the total quantity in the Total row) | A number with a unit (`NOS`, `pcs`, `kg` ...) is never taken as money; on a tilted photo the amount at the same height further right is used |
+| `For: M/S OM TRADERS` at the foot (no *Authorised Signatory*), or another bill showing above in the photo | The firm named both in the heading and after *For* is the seller |
+| `e-Way Bill No. Dated` read as one box | The date below the word *Dated* is the invoice date |
+| `Supplier Invoice No.` on a purchase voucher | The name of a box, not the supplier; the supplier is under `Supplier (Bill from)` |
+| The HSN / tax summary under a Tally invoice | Its `Total` row is never the invoice's total |
+| Only one of CGST and SGST readable | The other is equal, when taxable value + both = total |
+| `Tax Amount (in words): NIL` (export under LUT) | Tax is 0 |
+| `continued ...` at the end and no total | Says that the bill's next page is not in the file |
 | Total read wrongly, but the amount in words and a figure printed on the invoice agree | The total is corrected to that amount, with a warning |
 | No readable line items and no printed subtotal | Subtotal = total - tax, only when the total is confirmed by the amount in words and that subtotal is printed on the invoice |
 | Item table over two or more pages (`continued ...`, the head printed again on page 2) | The rows go on after the repeated column titles; the repeated head (parties, GSTINs) is skipped and does not end the table |

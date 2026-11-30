@@ -1,7 +1,7 @@
 """Flask web app for the invoice parser.
 
-Sidebar tabs: Dashboard (the start page), Companies, Upload (files, phone camera photo, paste), Invoices,
-Review queue, Data sheet, Vendors, Scanner.
+Sidebar tabs: Dashboard (the start page), Companies, Add invoices (files, phone camera photo, paste, a folder
+on this PC), Invoices, Review queue, Data sheet, Vendors.
 Data: MongoDB when MONGODB_URI is set (shared by every computer and the server), else SQLite in
 data/live (see config.py).
 JSON API: POST /api/parse, GET /api/invoices, GET /api/batches/<id>, GET /health.
@@ -37,10 +37,11 @@ from invoice_parser.companies import (ENTRY_TYPES, NO_COMPANY, NO_PROJECT, clean
                                       own_companies_text, parse_own_companies, side_of, with_sides)
 from invoice_parser.settings import load_settings, save_settings
 from invoice_parser.exporting import build_xlsx, to_csv
+from invoice_parser.notes import settled, sort_notes
 from invoice_parser.pipeline import get_parser
 from invoice_parser.scanner import FolderWatcher
-from invoice_parser.storage import (EDITABLE_FIELDS, EXPORT_COLUMNS, ITEM_COLUMNS, REVIEW_STATUSES, STATUSES,
-                                    TABLE_COLUMNS, move_legacy_data_to_demo, open_store)
+from invoice_parser.storage import (EDITABLE_FIELDS, EXPORT_COLUMNS, ITEM_COLUMNS, REVIEW_STATUSES, TABLE_COLUMNS,
+                                    move_legacy_data_to_demo, open_store)
 from invoice_parser.worker import BatchWorker
 
 log = logging.getLogger(__name__)
@@ -248,7 +249,11 @@ def _remember_project():
 def _render_result(result, invoice=None):
     # Escape "</" so the embedded JSON can never close the <script> tag early.
     payload = json.dumps(result, ensure_ascii=False, indent=2).replace("</", "<\\/")
-    return render_template("result.html", result=result, result_json=payload, invoice=invoice,
+    result = settled(result)  # shown with what its own figures prove; the saved result stays as it is
+    notes = sort_notes(result)
+    if invoice and invoice["review_status"] == "approved":  # a person has been through them
+        notes = {**notes, "fixed": notes["fixed"] + notes["check"], "check": []}
+    return render_template("result.html", result=result, result_json=payload, invoice=invoice, notes=notes,
                            edit_labels=EDIT_LABELS)
 
 
@@ -301,8 +306,43 @@ def index():
 
 @app.get("/upload")
 def upload_page():
-    return render_template("upload.html", batches=store().list_batches(limit=5),
+    return render_template("upload.html", batches=store().list_batches(limit=5), folder_import=_folder_import(),
                            recent=store().search(limit=8)[1], max_mb=config.MAX_UPLOAD_MB)
+
+
+def _on_web_server():
+    """True on Render: the app cannot see the folders of the user's PC ('Choose folder' uploads one)."""
+    return bool(os.environ.get("RENDER"))
+
+
+def _folder_import():
+    """The folder on this PC whose new files are imported (None on a web server)."""
+    if _on_web_server():
+        return None
+    saved = load_settings()
+    folder = saved.get("scan_folder", "")
+    found = {"folder": folder, "enabled": bool(saved.get("scan_folder_on")),
+             "exists": bool(folder) and Path(folder).is_dir(), "waiting": 0, "imported": 0}
+    if found["exists"]:
+        allowed = config.PDF_EXTENSIONS | config.IMAGE_EXTENSIONS
+        done = Path(folder) / "imported"
+        found["waiting"] = sum(1 for p in Path(folder).iterdir() if p.is_file() and p.suffix.lower() in allowed)
+        found["imported"] = sum(1 for p in done.iterdir() if p.is_file()) if done.is_dir() else 0
+    return found
+
+
+@app.post("/upload/folder")
+def save_folder_import():
+    """Switch the import from a folder on this PC on or off."""
+    if _on_web_server():
+        return _back_to("upload_page", "A website cannot open a folder by its path. Use Choose folder.")
+    folder = (request.form.get("folder") or "").strip().strip('"')
+    enabled = request.form.get("enabled") == "1"
+    if enabled and not (folder and Path(folder).is_dir()):
+        return _back_to("upload_page", f"Folder not found on this computer: {folder or '(empty)'}")
+    save_settings(scan_folder=folder, scan_folder_on=enabled)
+    return _back_to("upload_page", "Folder import is on: new files are added every few seconds." if enabled
+                    else "Folder import is off.")
 
 
 def _after_upload(url, message=None):
@@ -358,7 +398,7 @@ def invoices():
     return render_template("invoices.html", companies=store().company_names(), projects=store().project_names(),
                            rows=rows, columns=TABLE_COLUMNS, total=total, page=page, per=per, page_sizes=PAGE_SIZES,
                            pages=pages, filters=filters, stats=store().stats(), main_columns=LIST_MAIN_COLUMNS,
-                           statuses=STATUSES, review_statuses=REVIEW_STATUSES, money_columns=MONEY_COLUMNS)
+                           review_statuses=REVIEW_STATUSES, money_columns=MONEY_COLUMNS)
 
 
 @app.get("/data")
@@ -686,37 +726,11 @@ def batch_detail(batch_id):
     return render_template("batch.html", batch=summary, rows=rows, money_columns=MONEY_COLUMNS)
 
 
-# --- the old Phone camera page: its photo and paste options are on the Upload page now -------------
+# --- the old Phone camera and Scanner pages: what they had is on the Add invoices page now ----------
 @app.get("/camera")
+@app.get("/scanner")
 def camera():
     return redirect(url_for("upload_page"))
-
-
-@app.get("/scanner")
-def scanner():
-    saved = load_settings()
-    folder = saved.get("scan_folder", "")
-    waiting = imported = None
-    if folder and Path(folder).is_dir():
-        allowed = config.PDF_EXTENSIONS | config.IMAGE_EXTENSIONS
-        waiting = sum(1 for p in Path(folder).iterdir() if p.is_file() and p.suffix.lower() in allowed)
-        done = Path(folder) / "imported"
-        imported = sum(1 for p in done.iterdir() if p.is_file()) if done.is_dir() else 0
-    return render_template("scanner.html", folder=folder, enabled=bool(saved.get("scan_folder_on")),
-                           folder_ok=bool(folder) and Path(folder).is_dir(), waiting=waiting, imported=imported,
-                           last=scan_watcher.last_import, api_url=request.host_url.rstrip("/") + url_for("api_parse"))
-
-
-@app.post("/scanner")
-def scanner_save():
-    folder = (request.form.get("folder") or "").strip().strip('"')
-    enabled = request.form.get("enabled") == "1"
-    if enabled and not (folder and Path(folder).is_dir()):
-        return _back_to("scanner", f"Folder not found on this computer: {folder or '(empty)'}")
-    save_settings(scan_folder=folder, scan_folder_on=enabled)
-    flash("Scanner folder is on: new files are imported every few seconds." if enabled
-          else "Scanner folder is off.")
-    return redirect(url_for("scanner"))
 
 
 # --- exports -----------------------------------------------------------------------------

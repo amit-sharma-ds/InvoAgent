@@ -50,6 +50,24 @@
   </form>
 </section>
 
+{% if folder_import %}
+<section class="card" id="folder-import">
+  <h2>Import from a folder on this PC</h2>
+  <form method="post" action="{{ url_for('save_folder_import') }}" class="stack">
+    <input type="text" name="folder" value="{{ folder_import.folder }}" placeholder="D:\Invoices" aria-label="Folder path">
+    <label class="small"><input type="checkbox" name="enabled" value="1" {% if folder_import.enabled %}checked{% endif %}>
+      Import new files from this folder (each one then moves to its <code>imported</code> folder)</label>
+    <div><button class="btn secondary" type="submit">Save</button></div>
+  </form>
+  {% if folder_import.folder and not folder_import.exists %}
+    <p class="small missing">This folder does not exist on this computer.</p>
+  {% elif folder_import.folder %}
+    <p class="small muted">{{ 'On' if folder_import.enabled else 'Off' }} · {{ folder_import.waiting }} waiting ·
+      {{ folder_import.imported }} imported</p>
+  {% endif %}
+</section>
+{% endif %}
+
 <section>
   <div class="card">
     <h2>Recent uploads</h2>

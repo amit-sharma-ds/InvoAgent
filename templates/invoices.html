@@ -29,19 +29,18 @@
       <option value="{{ NO_PROJECT }}" {% if filters.project == NO_PROJECT %}selected{% endif %}>No project</option>
     </select>
     {% endif %}
-    <select name="status">
+    <select name="rstatus" aria-label="Status">
       <option value="">All statuses</option>
-      {% for s in statuses %}<option value="{{ s }}" {% if filters.status == s %}selected{% endif %}>{{ s }}</option>{% endfor %}
-    </select>
-    <select name="rstatus">
-      <option value="">Any review status</option>
       {% for s in review_statuses %}<option value="{{ s }}" {% if filters.review_status == s %}selected{% endif %}>{{ s }}</option>{% endfor %}
     </select>
-    <label class="small"><input type="checkbox" name="review" value="1" {% if filters.review %}checked{% endif %}> Needs review only</label>
+    {# the Review queue is the list of the invoices that need review; the Dashboard's "failed" opens with status #}
+    {% if filters.review %}<input type="hidden" name="review" value="1">
+    {% else %}<label class="small"><input type="checkbox" name="review" value="1"> Needs review only</label>{% endif %}
+    {% if filters.status %}<input type="hidden" name="status" value="{{ filters.status }}">{% endif %}
     {% if filters.batch_id %}<input type="hidden" name="batch" value="{{ filters.batch_id }}">{% endif %}
     <button class="btn" type="submit">Filter</button>
-    {% if filters.q or filters.status or filters.review or filters.batch_id or filters.review_status or filters.company or filters.project %}
-      <a class="small" href="{{ url_for('invoices') }}">Clear filters</a>
+    {% if filters.q or filters.status or filters.batch_id or filters.review_status or filters.company or filters.project %}
+      <a class="small" href="{{ url_for('invoices', review='1' if filters.review else none) }}">Clear filters</a>
     {% endif %}
   </form>
   {% if stats.failed %}

@@ -19,7 +19,7 @@ from pathlib import Path
 from . import config
 from . import normalize as nz
 from .companies import ENTRY_TYPES, MONEY_FIELDS, NO_COMPANY, NO_PROJECT, build_dashboard, known_companies
-from .extract import REQUIRED_FIELDS, overall_confidence
+from .extract import NAMED_TWICE_LABELS, REQUIRED_FIELDS, overall_confidence
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS batches (
@@ -159,10 +159,17 @@ KNOWN_PARTY = 0.95        # a party name read exactly as approved before for its
 KNOWN_PARTY_FIXED = 0.9   # ... or put back from a misreading of it
 
 
+def _bare_name(name):
+    """A name without 'M/s' (also misread: 'Mlis') and case, for comparing."""
+    return re.sub(r"^(?:m\s*/+\s*s|m[il1]{1,2}[i/]?s)[.\s]+", "", (name or "").lower()).strip()
+
+
 def known_party_names(result, store, warnings_key="warnings"):
-    """A party name misread in handwriting ('Kavya Infotach') is replaced by the name approved before for
-    the same GSTIN ('Kavya Infotech'), when the GSTIN passes its check digit and the two names are alike
-    (so a misread GSTIN of another firm never renames a party). The change is listed in the warnings."""
+    """A party name misread in handwriting ('Kavya Infotach') is replaced by the name typed for your company
+    with that GSTIN, or approved before for it ('Kavya Infotech'), when the GSTIN passes its check digit and
+    the two names are alike (so a misread GSTIN of another firm never renames a party). An approved name may
+    itself have been misread, so it never replaces a name that was read well or is printed twice on the
+    bill. The change is listed in the warnings."""
     from rapidfuzz import fuzz
 
     from .companies import _words
@@ -184,19 +191,87 @@ def known_party_names(result, store, warnings_key="warnings"):
         name, approved = party.get("name"), known.get(party.get("tax_id"))
         if not name or not approved:
             continue
-        if name.lower() == approved.lower() or (party["tax_id"] in own and _words(name) == _words(approved)):
+        is_own = party["tax_id"] in own
+        if (_bare_name(name) == _bare_name(approved) or (is_own and _words(name) == _words(approved))):
             sure = KNOWN_PARTY  # read exactly as a person approved it before for this GSTIN
-        elif fuzz.ratio(name.lower(), approved.lower()) >= 60:
+        elif not is_own and fields[key].get("source_label") in NAMED_TWICE_LABELS:
+            continue  # printed on this bill in the heading and again after 'For': surer than an older reading
+        elif fuzz.ratio(name.lower(), approved.lower()) < (60 if is_own else 75):
+            continue
+        elif not is_own and (fields[key].get("confidence") or 0) >= config.REVIEW_CONFIDENCE:
+            sure = KNOWN_PARTY_FIXED  # the same firm, and read well: an older reading never changes a clear name
+        else:
             party["name"] = approved
             sure = KNOWN_PARTY_FIXED
+            whose = "your company's name" if is_own else "the name approved before"
             result.setdefault(warnings_key, []).append(
-                f"{key.capitalize()} name was read as '{name}' and set to '{approved}', the name approved before "
+                f"{key.capitalize()} name was read as '{name}' and set to '{approved}', {whose} "
                 f"for GSTIN {party['tax_id']}.")
-        else:
-            continue
         fields[key]["confidence"] = max(fields[key].get("confidence") or 0, sure)
         learned = True
     if learned:  # the app learns from approvals: a party known this way no longer sends the invoice to review
+        result["overall_confidence"] = overall_confidence(fields)
+
+
+def use_known(result, store):
+    """What the app already knows put to use on a new reading: the GSTINs of your companies, the names known
+    for a GSTIN and the numbers of a seller's other invoices. Each change is listed in the notes."""
+    complete_own_gstin(result, store)
+    known_party_names(result, store)
+    known_number_series(result, store)
+
+
+def complete_own_gstin(result, store):
+    """The buyer's GSTIN written by hand with letters misread ('06BKXPT48223ZY' for '06BKXPT4822Q3ZY'):
+    when the state and the PAN's first nine characters are those of one of your companies and at most three
+    characters differ in all, it is that company's. No other firm's GSTIN starts the same way."""
+    from rapidfuzz.distance import Levenshtein
+
+    fields = result.get("fields") or {}
+    buyer = (fields.get("buyer") or {}).get("value")
+    if not buyer or buyer.get("tax_id") or not hasattr(store, "own_companies"):
+        return
+    seller_id = ((fields.get("seller") or {}).get("value") or {}).get("tax_id")
+    if not seller_id:
+        return  # the GSTIN on the bill may be the seller's
+    own = {f["gstin"] for f in store.own_companies() if f.get("gstin") and f["gstin"] != seller_id}
+    for token in re.findall(r"[0-9A-Z]{12,17}", (result.get("raw_text") or "").upper()):
+        for gstin in own:
+            if token[:11] == gstin[:11] and Levenshtein.distance(token, gstin) <= 3:
+                buyer["tax_id"] = gstin
+                result.setdefault("checks", {})["buyer_gstin_valid"] = True
+                result.setdefault("warnings", []).append(
+                    f"Buyer GSTIN was read as '{token}' and set to '{gstin}', your company's.")
+                return
+
+
+_LOOK_ALIKES = str.maketrans("IL|OQSBZG", "111005826")
+
+
+def known_number_series(result, store):
+    """An invoice number whose first letter was cut off by the photo's edge ('VIN/2026-27/023'), or read as a
+    look-alike ('KV1N/...'), in a series known from at least two other invoices of the same seller
+    ('KVIN/2026-27/...'). A series seen twice itself is never changed."""
+    fields = result.get("fields") or {}
+    field = fields.get("invoice_number")
+    seller_id = ((fields.get("seller") or {}).get("value") or {}).get("tax_id")
+    series = re.fullmatch(r"(.*[A-Za-z].*\D)(\d+)", (field or {}).get("value") or "")
+    if not series or not seller_id or not hasattr(store, "seller_numbers") or not nz.gstin_checksum_ok(seller_id):
+        return
+    prefix, counts = series.group(1), {}
+    for number in set(store.seller_numbers(seller_id)) - {field["value"]}:
+        other = re.fullmatch(r"(.*\D)(\d+)", number or "")
+        if other:
+            counts[other.group(1)] = counts.get(other.group(1), 0) + 1
+    if counts.get(prefix, 0) >= 2:
+        return
+    same = [k for k, seen in counts.items() if seen >= 2 and k != prefix and (
+        (len(prefix) >= 4 and k[1:] == prefix) or k.upper().translate(_LOOK_ALIKES) == prefix.upper().translate(_LOOK_ALIKES))]
+    if len(same) == 1:
+        fixed = same[0] + series.group(2)
+        result.setdefault("warnings", []).append(
+            f"Invoice number was read as '{field['value']}' and set to '{fixed}', like this seller's other invoices.")
+        field.update(value=fixed, confidence=max(field.get("confidence") or 0, KNOWN_PARTY_FIXED))
         result["overall_confidence"] = overall_confidence(fields)
 
 
@@ -288,8 +363,10 @@ def flatten(result: dict) -> dict:
     items_ok = checks.get("line_items_sum_equals_subtotal")
     conf = result.get("overall_confidence")
     missing_required = any(fields.get(n) is None for n in REQUIRED_FIELDS)
+    # CGST that is not SGST, or a total that is not the amount in words, is a misread figure
+    misread = any(checks.get(c) is False for c in ("cgst_equals_sgst", "total_matches_amount_in_words"))
     needs_review = ((conf or 0) < config.REVIEW_CONFIDENCE or totals_ok is False
-                    or items_ok is False or missing_required)
+                    or items_ok is False or missing_required or misread)
     return {
         "pages": result.get("pages"),
         "method": (result.get("extraction") or {}).get("method"),
@@ -569,6 +646,13 @@ class InvoiceStore:
                 f" SELECT buyer_tax_id, buyer_name FROM invoices WHERE review_status = 'approved'"
                 f" AND buyer_tax_id IN ({marks}) AND buyer_name IS NOT NULL", ids + ids).fetchall()
         return _most_common_names((r["t"], r["n"]) for r in rows)
+
+    def seller_numbers(self, tax_id):
+        """The invoice numbers of a seller's saved invoices (rejected ones left out)."""
+        with self._db() as con:
+            return [r[0] for r in con.execute(
+                "SELECT invoice_number FROM invoices WHERE seller_tax_id = ? AND invoice_number IS NOT NULL"
+                " AND status = 'done' AND COALESCE(review_status, '') != 'rejected'", (tax_id,))]
 
     def batch_summary(self, batch_id):
         members = "id IN (SELECT invoice_id FROM batch_members WHERE batch_id = ?)"

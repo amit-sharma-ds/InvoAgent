@@ -52,7 +52,7 @@ def import_folder_once(folder, store, notify=None, settle=SETTLE_SECONDS):
 
 
 class FolderWatcher:
-    """Checks the scanner folder chosen on the Scanner page (settings.json) in a background thread."""
+    """Checks the folder chosen on the Add invoices page (settings.json) in a background thread."""
 
     def __init__(self, store, notify, settings):
         self.store, self.notify, self.settings = store, notify, settings

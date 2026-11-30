@@ -416,6 +416,7 @@ a.kpi:hover { border-color: #c7d2fe; }
 .own-companies-form { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
 .own-companies-form textarea { flex: 1 1 320px; min-width: 0; max-width: 560px; padding: 8px 10px; border: 1px solid var(--border);
   border-radius: 8px; font: inherit; color: var(--text); background: #fff; resize: vertical; }
+#folder-import input[type="text"] { max-width: 520px; padding: 9px 10px; border: 1px solid var(--border); border-radius: 8px; font: inherit; }
 .bulk-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 /* Shown once a row is picked, as a bar at the bottom of the window: the table does not move. */
 html.js .bulk-actions:not(.picked) { display: none; }
