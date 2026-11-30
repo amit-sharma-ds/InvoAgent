@@ -1,10 +1,11 @@
 {% extends "base.html" %}
 
 {% macro cell(c, v, invoice_link=False, extra=False) -%}
-<td class="{% if v is number and c not in yes_no_columns %}num{% endif %}{% if extra %} extra{% endif %}" data-v="{{ '' if v is none else v }}"
+<td class="{% if v is number and c not in yes_no_columns %}num{% endif %}{% if extra %} extra{% endif %}" data-v="{{ '' if v is none else (v | time_key if c in time_columns else v) }}"
     {%- if v is string and v | length > 30 %} title="{{ v }}"{% endif %}>
   {%- if invoice_link and v is not none -%}<a href="{{ url_for('invoice_detail', invoice_id=v) }}">{{ v }}</a>
   {%- elif v is none -%}<span class="null" title="Not found">–</span>
+  {%- elif c in time_columns -%}<span class="when">{{ v | shown_time }}</span>
   {%- elif c in money_columns -%}{{ "{:,.2f}".format(v) }}
   {%- elif c == 'quantity' and v is number and v == v | int -%}{{ v | int }}
   {%- elif c in yes_no_columns -%}{{ 'yes' if v else 'no' }}
@@ -64,7 +65,7 @@
     <table class="sheet" data-money="subtotal,tax,discount,shipping,total" data-pages>
       <thead><tr>
         {% for c in columns %}
-          <th data-col="{{ c }}"{% if c not in main_columns %} class="extra"{% endif %}>{{ c.replace('_', ' ') }}</th>
+          <th data-col="{{ c }}"{% if c not in main_columns %} class="extra"{% endif %}>{{ labels.get(c, c.replace('_', ' ')) }}</th>
           {% if loop.first %}<th data-col="items">items</th>{% endif %}
         {% endfor %}
       </tr></thead>

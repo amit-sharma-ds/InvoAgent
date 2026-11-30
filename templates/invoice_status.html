@@ -4,7 +4,7 @@
 <a class="back-link" href="{{ back_url }}">&larr; Back</a>
 <section class="card">
   <h1>{{ invoice.file_name }}</h1>
-  <p class="muted small">Invoice #{{ invoice.id }} in the database</p>
+  <p class="muted small">Invoice #{{ invoice.id }} · Uploaded {{ invoice.created_at | shown_time }}</p>
   {% if invoice.status == 'failed' %}
     <p class="missing">Processing failed: {{ invoice.error }}</p>
     <form method="post" action="{{ url_for('reprocess', invoice_id=invoice.id) }}" class="inline">

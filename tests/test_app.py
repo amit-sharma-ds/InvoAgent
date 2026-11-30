@@ -493,6 +493,55 @@ def test_folder_import_is_on_the_add_invoices_page(client, tmp_path, monkeypatch
     assert app_module.load_settings()["scan_folder_on"] is False
 
 
+def test_saved_times_are_shown_in_indian_time():
+    """A web server's clock is UTC: 8 in the evening there is half past one the next day in India."""
+    assert app_module.shown_time("2026-01-15T06:30:00+00:00") == "15 Jan 2026, 12:00 PM"
+    assert app_module.shown_time("2026-01-31T20:00:05+00:00") == "01 Feb 2026, 01:30 AM"
+    assert app_module.shown_time("2026-01-15T09:05:00+05:30") == "15 Jan 2026, 09:05 AM"  # saved by a PC in India
+    assert app_module.shown_time("2026-01-15T09:05:00") == "15 Jan 2026, 09:05 AM"
+    assert app_module.shown_time(None) == app_module.shown_time("") == app_module.shown_time("soon") == ""
+    # sorting: 06:30 UTC is after 11:00 in India, although the saved text sorts before it
+    assert app_module.time_key("2026-01-15T06:30:00+00:00") > app_module.time_key("2026-01-15T11:00:00+05:30")
+
+
+def test_every_list_shows_when_an_invoice_was_uploaded(client, monkeypatch):
+    import csv
+    from datetime import datetime
+
+    from openpyxl import load_workbook
+
+    saved, shown = "2026-01-31T20:00:05+00:00", "01 Feb 2026, 01:30 AM"
+    with monkeypatch.context() as m:
+        m.setattr("invoice_parser.storage._now", lambda: saved)  # as a web server in UTC saves it
+        first = _upload(client, _to_pdf(_colon_layout) + b"%when", "when.pdf")
+        client.post(f"/invoices/{first}/review", data={"decision": "approved"})
+    try:
+        for url in ("/invoices", "/data", "/upload", "/dashboard", f"/invoices/{first}"):
+            page = client.get(url).data.decode("utf-8")
+            assert shown in page and saved not in page, url
+        for url in ("/invoices", "/data"):
+            page = client.get(url).data.decode("utf-8")
+            assert "uploaded</th>" in page and page.index("file name</th>") < page.index("uploaded</th>") < \
+                page.index("company</th>"), url
+        assert 'data-v="2026-02-01 01:30:05"' in client.get("/data").data.decode("utf-8")  # sorts by the time
+        page = client.get(f"/invoices/{first}").data.decode("utf-8")
+        assert f"Uploaded {shown}" in page and page.count(shown) == 2  # and the time of the approval
+        rows = list(csv.DictReader(io.StringIO(client.get("/export/invoices.csv").data.decode("utf-8-sig"))))
+        assert next(r for r in rows if r["id"] == str(first))["created_at"] == "2026-02-01 01:30:05"
+        sheet = load_workbook(io.BytesIO(client.get("/export/invoices.xlsx").data))["Invoices"]
+        head = [c.value for c in sheet[1]]
+        assert head == app_module.EXPORT_COLUMNS  # the downloads keep their columns and their order
+        row = next(r for r in sheet.iter_rows(min_row=2, values_only=True) if r[0] == first)
+        assert row[head.index("created_at")] == datetime(2026, 2, 1, 1, 30, 5)  # a real time, not text
+        letter = sheet.cell(1, head.index("created_at") + 1).column_letter
+        assert sheet.column_dimensions[letter].width >= 20
+        # one waiting to be read, or one that failed
+        app_module.store().save_error(first, "FileNotFoundError: made up")
+        assert f"Uploaded {shown}" in client.get(f"/invoices/{first}").data.decode("utf-8")
+    finally:
+        app_module.store().delete([first])
+
+
 def test_the_lists_have_one_status_filter(client):
     """Invoices: one status choice (pending / approved / rejected). The Review queue is already the list of
     what needs review, so it has no tick box for that; the Dashboard's 'failed' still opens its list."""

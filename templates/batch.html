@@ -4,7 +4,7 @@
 <a class="back-link" href="{{ url_for('upload_page') }}">&larr; Back to Add invoices</a>
 <section class="card">
   <h1>{{ batch.name }}</h1>
-  <p class="muted small">Batch #{{ batch.id }} · created {{ batch.created_at }}</p>
+  <p class="muted small">Batch #{{ batch.id }} · Uploaded {{ batch.created_at | shown_time }}</p>
   {% set pct = (100 * batch.finished / batch.total) if batch.total else 0 %}
   <div class="progress"><div class="bar" style="width: {{ pct | round(1) }}%"></div></div>
   <p class="stat-row">

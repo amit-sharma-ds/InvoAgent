@@ -77,7 +77,7 @@
           <li>
             <a href="{{ url_for('invoice_detail', invoice_id=r.id) }}">{{ r.file_name }}</a>
             <span class="status {{ r.status }}">{{ r.status }}</span>
-            <span class="muted small">{{ r.company or 'No company' }}{% if r.total is not none %} · {{ r.total | amount(r.currency) }} {{ r.currency or '' }}{% endif %}</span>
+            <span class="muted small">{{ r.company or 'No company' }}{% if r.total is not none %} · {{ r.total | amount(r.currency) }} {{ r.currency or '' }}{% endif %} · <span class="when">{{ r.created_at | shown_time }}</span></span>
           </li>
         {% endfor %}
       </ul>

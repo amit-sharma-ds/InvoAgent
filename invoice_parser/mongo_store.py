@@ -524,7 +524,7 @@ class MongoInvoiceStore:
                         "month_total": {"$sum": {"$cond": [
                             {"$eq": [{"$substrCP": [{"$ifNull": ["$created_at", ""]}, 0, 7]}, month]},
                             {"$ifNull": ["$total", 0]}, 0]}}}}])]
-        recent_cols = ["id", "file_name", "status", "needs_review", "review_status", "duplicate_of", "invoice_number",
+        recent_cols = ["id", "file_name", "created_at", "status", "needs_review", "review_status", "duplicate_of", "invoice_number",
                        "invoice_date", "seller_name", "total", "currency"]
         recent_rows = [self._row(d, recent_cols) for d in
                        self.invoices.find({}, self._projection(recent_cols)).sort("id", -1).limit(recent)]

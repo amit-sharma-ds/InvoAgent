@@ -36,12 +36,13 @@ from invoice_parser.companies import (ENTRY_TYPES, NO_COMPANY, NO_PROJECT, clean
                                       company_gstins, file_without_company, folders,
                                       own_companies_text, parse_own_companies, side_of, with_sides)
 from invoice_parser.settings import load_settings, save_settings
-from invoice_parser.exporting import build_xlsx, to_csv
+from invoice_parser.exporting import TIME_COLUMNS, build_xlsx, to_csv
 from invoice_parser.notes import settled, sort_notes
 from invoice_parser.pipeline import get_parser
 from invoice_parser.scanner import FolderWatcher
 from invoice_parser.storage import (EDITABLE_FIELDS, EXPORT_COLUMNS, ITEM_COLUMNS, REVIEW_STATUSES, TABLE_COLUMNS,
                                     move_legacy_data_to_demo, open_store)
+from invoice_parser.timing import india_now, india_time
 from invoice_parser.worker import BatchWorker
 
 log = logging.getLogger(__name__)
@@ -66,11 +67,15 @@ PAGE_SIZES = (10, 20, 50, 100)
 SHEET_ROW_LIMIT = 5000  # rows shown in the browser; the Excel / CSV downloads always have everything
 MONEY_COLUMNS = {"subtotal", "tax", "discount", "shipping", "total"}
 # Wide tables show these columns first; "Show all columns" adds the others
-LIST_MAIN_COLUMNS = {"id", "file_name", "company", "status", "review_status", "duplicate_of", "invoice_number",
+LIST_MAIN_COLUMNS = {"id", "file_name", "created_at", "company", "status", "review_status", "duplicate_of", "invoice_number",
                      "invoice_date", "seller_name", "buyer_name", "currency", "total"}
-SHEET_MAIN_COLUMNS = {"id", "file_name", "company", "entry_type", "review_status", "invoice_number", "invoice_date",
+SHEET_MAIN_COLUMNS = {"id", "file_name", "created_at", "company", "entry_type", "review_status", "invoice_number", "invoice_date",
                       "seller_name", "seller_tax_id", "buyer_name", "buyer_tax_id", "currency", "subtotal", "tax",
                       "total"}
+COLUMN_LABELS = {"created_at": "uploaded"}  # a column's title where its name does not say it
+# the Data sheet has the time of the upload beside the file's name (the downloads keep their order)
+SHEET_COLUMNS = [c for c in EXPORT_COLUMNS if c != "created_at"]
+SHEET_COLUMNS.insert(SHEET_COLUMNS.index("file_name") + 1, "created_at")
 EDIT_LABELS = [("invoice_number", "Invoice number"), ("invoice_date", "Invoice date"), ("due_date", "Due date"),
                ("po_number", "PO number"), ("currency", "Currency"), ("seller_name", "Seller name"),
                ("seller_tax_id", "Seller GSTIN / tax ID"), ("buyer_name", "Buyer name"),
@@ -371,7 +376,7 @@ def upload():
         return _after_upload(url_for("invoice_detail", invoice_id=invoice_id),
                              None if is_new else "This exact file was processed before. Showing the saved result.")
 
-    batch_id = store().create_batch(f"Upload of {len(files)} files, {datetime.now():%d %b %Y %H:%M}")
+    batch_id = store().create_batch(f"Upload of {len(files)} files, {india_now():%d %b %Y, %I:%M %p}")
     duplicates = sum(1 for name, data in files
                      if not store().add_file(name, data, batch_id=batch_id, company=company, project=project)[1])
     worker().notify()
@@ -398,7 +403,8 @@ def invoices():
     return render_template("invoices.html", companies=store().company_names(), projects=store().project_names(),
                            rows=rows, columns=TABLE_COLUMNS, total=total, page=page, per=per, page_sizes=PAGE_SIZES,
                            pages=pages, filters=filters, stats=store().stats(), main_columns=LIST_MAIN_COLUMNS,
-                           review_statuses=REVIEW_STATUSES, money_columns=MONEY_COLUMNS)
+                           review_statuses=REVIEW_STATUSES, money_columns=MONEY_COLUMNS, labels=COLUMN_LABELS,
+                           time_columns=TIME_COLUMNS)
 
 
 @app.get("/data")
@@ -410,8 +416,8 @@ def data_sheet():
     rows = with_sides(store().export_rows(**filters), store().money_rows(), store().own_companies())
     items = store().export_line_items(**filters)
     return render_template("data.html", rows=rows[:SHEET_ROW_LIMIT], items=items[:SHEET_ROW_LIMIT * 5],
-                           total_rows=len(rows), total_items=len(items), columns=EXPORT_COLUMNS,
-                           main_columns=SHEET_MAIN_COLUMNS,
+                           total_rows=len(rows), total_items=len(items), columns=SHEET_COLUMNS,
+                           main_columns=SHEET_MAIN_COLUMNS, labels=COLUMN_LABELS, time_columns=TIME_COLUMNS,
                            item_columns=ITEM_COLUMNS, money_columns=MONEY_COLUMNS | {"unit_price", "amount"},
                            yes_no_columns={"needs_review", "totals_ok", "line_items_ok", "edited"},
                            filters=filters, items_first=request.args.get("sheet") == "items")
@@ -428,6 +434,20 @@ def short_note(note):
     text = re.sub(rf"\bwas read as {_MISREAD_NUMBER}", "was misread", note or "")
     text = re.sub(r"[.:;,]?\s*please check(?: it| them)?\.?\s*$", "", text, flags=re.IGNORECASE).rstrip()
     return text + "." if text and text[-1] not in ".)!?" else text
+
+
+@app.template_filter("shown_time")
+def shown_time(value):
+    """A saved time as people read it, in Indian time: '15 Jan 2026, 12:00 PM'."""
+    when = india_time(value)
+    return f"{when:%d %b %Y, %I:%M %p}" if when else ""
+
+
+@app.template_filter("time_key")
+def time_key(value):
+    """A saved time for sorting: Indian time whatever zone it was saved in."""
+    when = india_time(value)
+    return f"{when:%Y-%m-%d %H:%M:%S}" if when else ""
 
 
 @app.template_filter("amount")
@@ -596,7 +616,7 @@ def company_files_zip():
                         "(the database had no space left for them); their invoice data is saved.\n")
     out.seek(0)
     return send_file(out, mimetype="application/zip", as_attachment=True,
-                     download_name=f"{folder}-{datetime.now():%Y%m%d-%H%M}.zip")
+                     download_name=f"{folder}-{india_now():%Y%m%d-%H%M}.zip")
 
 
 NO_ORIGINAL_FILE = ("The original file is not available (the database had no space left for it); the invoice "
@@ -737,7 +757,7 @@ def camera():
 def _download(data, name, mimetype):
     stem, ext = Path(name).stem, Path(name).suffix
     return Response(data, mimetype=mimetype, headers={
-        "Content-Disposition": f'attachment; filename="{stem}-{workspace()}-{datetime.now():%Y%m%d-%H%M}{ext}"'})
+        "Content-Disposition": f'attachment; filename="{stem}-{workspace()}-{india_now():%Y%m%d-%H%M}{ext}"'})
 
 
 @app.get("/export/invoices.csv")

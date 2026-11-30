@@ -294,7 +294,8 @@
       {% for r in ov.recent %}
         <tr data-href="{{ url_for('invoice_detail', invoice_id=r.id) }}">
           <td><a href="{{ url_for('invoice_detail', invoice_id=r.id) }}">#{{ r.id }}</a></td>
-          <td>{{ r.seller_name or r.file_name }}<br><span class="muted small">{{ r.invoice_number or 'no number' }} · {{ r.invoice_date or 'no date' }}</span></td>
+          <td>{{ r.seller_name or r.file_name }}<br><span class="muted small">{{ r.invoice_number or 'no number' }} · {{ r.invoice_date or 'no date' }}<br>
+            <span class="when">Uploaded {{ r.created_at | shown_time }}</span></span></td>
           <td class="num">{% if r.total is not none %}{{ r.total | amount(r.currency) }} {{ r.currency or '' }}{% endif %}</td>
           <td>{% if r.status != 'done' %}<span class="status {{ r.status }}">{{ r.status }}</span>
               {% elif r.duplicate_of %}<span class="status failed">duplicate?</span>

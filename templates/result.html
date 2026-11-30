@@ -59,7 +59,8 @@
   <div class="result-head">
     <div>
       <h1>{{ result.source_file }}</h1>
-      <p class="muted small">{{ result.pages }} page{{ 's' if result.pages != 1 }}</p>
+      <p class="muted small">{{ result.pages }} page{{ 's' if result.pages != 1 }}
+        {%- if invoice and invoice.created_at %} · Uploaded {{ invoice.created_at | shown_time }}{% endif %}</p>
     </div>
     <div class="overall">Overall confidence {{ badge(result.overall_confidence) }}</div>
   </div>
@@ -126,7 +127,7 @@
     <div>
       <h2>Review</h2>
       <p class="small">Status: <span class="status {{ invoice.review_status or 'pending' }}">{{ invoice.review_status or 'pending' }}</span>
-        {% if invoice.reviewed_at %} · {{ invoice.reviewed_at }}{% endif %}
+        {% if invoice.reviewed_at %} · {{ invoice.reviewed_at | shown_time }}{% endif %}
         {% if invoice.edited %} · <span class="badge mid">corrected by reviewer</span>{% endif %}
         {% if invoice.duplicate_of %} · <a class="dup-link" href="{{ url_for('invoice_detail', invoice_id=invoice.duplicate_of) }}">possible duplicate of #{{ invoice.duplicate_of }}</a>{% endif %}</p>
       {% if invoice.review_note %}<p class="muted small">Note: {{ invoice.review_note }}</p>{% endif %}

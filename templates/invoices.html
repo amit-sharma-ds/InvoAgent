@@ -70,7 +70,7 @@
   <div class="table-wrap">
     <table class="data" id="invoice-table">
       <thead><tr><th class="pick"><input type="checkbox" id="pick-all" title="Select all on this page" aria-label="Select all on this page"></th>
-        {% for c in columns %}<th class="{% if c in money_columns %}num{% endif %}{% if c not in main_columns %} extra{% endif %}">{{ c.replace('_', ' ') }}</th>{% endfor %}</tr></thead>
+        {% for c in columns %}<th class="{% if c in money_columns %}num{% endif %}{% if c not in main_columns %} extra{% endif %}">{{ labels.get(c, c.replace('_', ' ')) }}</th>{% endfor %}</tr></thead>
       <tbody>
         {% for r in rows %}
           <tr class="{% if r.needs_review %}review{% endif %}{% if loop.index is even %} alt{% endif %}" data-href="{{ url_for('invoice_detail', invoice_id=r.id) }}">
@@ -80,6 +80,7 @@
               <td class="{% if c in money_columns %}num{% endif %}{% if c not in main_columns %} extra{% endif %}">
                 {%- if c == 'id' -%}<a href="{{ url_for('invoice_detail', invoice_id=v) }}">{{ v }}</a>
                 {%- elif v is none -%}<span class="null" title="Not found">–</span>
+                {%- elif c in time_columns -%}<span class="when">{{ v | shown_time }}</span>
                 {%- elif c in money_columns -%}{{ "{:,.2f}".format(v) }}
                 {%- elif c == 'overall_confidence' -%}{{ (v * 100) | round | int }}%
                 {%- elif c == 'needs_review' -%}{{ 'yes' if v else 'no' }}

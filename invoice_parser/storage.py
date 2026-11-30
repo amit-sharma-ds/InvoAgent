@@ -110,7 +110,7 @@ _ADDED_COLUMNS = {"review_status": "TEXT DEFAULT 'pending'", "review_note": "TEX
 
 # Columns shown in the table view (same set for every invoice; missing values are NULL).
 TABLE_COLUMNS = [
-    "id", "file_name", "company", "project", "status", "needs_review", "review_status", "duplicate_of", "invoice_number",
+    "id", "file_name", "created_at", "company", "project", "status", "needs_review", "review_status", "duplicate_of", "invoice_number",
     "invoice_date", "due_date", "po_number", "seller_name", "seller_tax_id", "buyer_name", "buyer_tax_id",
     "currency", "subtotal", "tax", "discount", "shipping", "total", "line_item_count", "overall_confidence",
 ]
@@ -753,7 +753,7 @@ class InvoiceStore:
                 " AND (duplicate_of IS NULL OR review_status = 'approved')"  # a copy is not counted twice
                 " GROUP BY currency ORDER BY total DESC", (month,))]
             recent_rows = [dict(r) for r in con.execute(
-                "SELECT id, file_name, status, needs_review, review_status, duplicate_of, invoice_number,"
+                "SELECT id, file_name, created_at, status, needs_review, review_status, duplicate_of, invoice_number,"
                 " invoice_date, seller_name, total, currency FROM invoices ORDER BY id DESC LIMIT ?", (recent,))]
         return {**stats, "review": review, "duplicates": duplicates, "totals": totals, "recent": recent_rows}
 
