@@ -35,7 +35,7 @@ def _upload(client, data, name):
 
 
 def test_pages_render(client):
-    for url in ["/dashboard", "/upload", "/invoices", "/invoices?review=1", "/data", "/vendors",
+    for url in ["/dashboard", "/upload", "/invoices", "/invoices?review=1", "/invoices?sheet=items", "/vendors",
                 "/companies", "/dashboard?company=-", "/invoices?company=-"]:
         assert client.get(url).status_code == 200, url
     start = client.get("/")  # the Dashboard is the start page
@@ -44,7 +44,7 @@ def test_pages_render(client):
 
 def test_sidebar_has_tabs_and_no_demo_workspace(client):
     html = client.get("/dashboard").data.decode("utf-8")
-    for tab in ["Dashboard", "Companies", "Add invoices", "Invoices", "Review queue", "Data sheet", "Vendors"]:
+    for tab in ["Dashboard", "Companies", "Add invoices", "Invoices", "Review queue", "Vendors"]:
         assert tab in html
     assert "Overview" not in html  # one start page: its counts and recent invoices are on the Dashboard
     assert "Phone camera</a>" not in html  # the camera page is part of Add invoices
@@ -124,23 +124,84 @@ def test_zip_upload_becomes_a_batch_with_exports(client):
     assert xlsx.status_code == 200 and xlsx.data[:2] == b"PK"
 
 
-def test_data_sheet_shows_all_invoices_and_line_items(client):
-    client.post("/upload", data={"files": (io.BytesIO(_to_pdf(_colon_layout)), "sheet.pdf")},
-                content_type="multipart/form-data")
-    page = client.get("/data")
-    assert page.status_code == 200
-    html = page.data.decode("utf-8")
-    assert "Data sheet" in html and "INV-2024-0042" in html
-    assert 'data-sheet="sheet-items"' in html and "Laptop Stand" in html  # line-item sheet
-    assert html.count('<details class="menu">') == 1 and "/export/invoices.xlsx" in html  # one Download menu
-    assert "/export/invoices.csv" in html and "/export/line_items.csv" in html
-    assert '<span class="null" title="Not found">–</span>' in html  # a missing field is shown as a dash
-    assert "seller_tax_id" in html and "buyer_tax_id" in html  # every export column is there
+def test_invoices_and_the_data_sheet_are_one_page(client):
+    """One page with the invoices, their line items, the totals, the downloads and the actions for the selected
+    ones. There is no Data sheet tab or button; its old links open the Invoices page with their filters."""
+    invoice_id = _upload(client, _to_pdf(_colon_layout) + b"%one page", "sheet.pdf")
+    row = app_module.store().get(invoice_id)
+    n = len(row["line_items"])
+    try:
+        html = client.get("/invoices?q=sheet.pdf").data.decode("utf-8")
+        assert "<h1>Invoices</h1>" in html and "INV-2024-0042" in html and "Data sheet" not in html
+        assert "Invoices (1)</a>" in html and f"Line items ({n})</a>" in html and n
+        assert f'<li><strong>{row["currency"]}</strong>' in html and f'total <b>{row["total"]:,.2f}</b>' in html
+        assert html.count('<details class="menu">') == 1  # one Download menu, with the filters of the page
+        for name in ("invoices.xlsx", "invoices.csv", "line_items.csv"):
+            assert f'href="/export/{name}?q=sheet.pdf"' in html, name
+        assert f'name="ids" value="{invoice_id}"' in html  # select, then Move / Set project / Delete
+        for action in ("Move selected", "Set project", "Delete selected"):
+            assert f">{action}</button>" in html, action
+        assert '<span class="null" title="Not found">–</span>' in html  # a missing field is shown as a dash
+        head = html.split("<thead>")[1].split("</thead>")[0]
+        names = re.findall(r">([^<>]+)</(?:a|th)>", head)
+        assert names == ["id", "items", *(app_module.COLUMN_LABELS.get(c, c.replace("_", " "))
+                                          for c in app_module.SHEET_COLUMNS[1:])]  # every export column is there
+        assert set(app_module.SHEET_COLUMNS) == set(app_module.EXPORT_COLUMNS)
+
+        items = client.get("/invoices?q=sheet.pdf&sheet=items").data.decode("utf-8")
+        assert items.count("Laptop Stand") >= 1 and items.count('<tr class="') == n
+        assert 'name="ids"' not in items and "Show all" not in items and 'class="sheet-tab active"' in items
+        assert '<input type="hidden" name="sheet" value="items">' in items  # another filter keeps the tab
+        assert "amount <b>" in items
+        assert "No line items found." in client.get("/invoices?q=nothing+like+it&sheet=items").data.decode("utf-8")
+
+        old = client.get("/data?company=-&sheet=items&q=a%26b")
+        assert old.status_code == 302 and old.headers["Location"] == "/invoices?company=-&sheet=items&q=a%26b"
+        assert client.get("/data").headers["Location"] == "/invoices"
+        for url in ("/companies", "/dashboard", "/upload", "/vendors", "/invoices?review=1", f"/invoices/{invoice_id}"):
+            page = client.get(url).data.decode("utf-8")
+            assert "Data sheet" not in page and 'href="/data' not in page, url
+        batch = app_module.store().create_batch("made up")
+        page = client.get(f"/batches/{batch}").data.decode("utf-8")
+        assert page.count(f'href="/invoices?batch={batch}"') == 1 and "Data sheet" not in page
+    finally:
+        app_module.store().delete([invoice_id])
+
+
+def test_the_invoices_page_sorts_by_a_column_title(client):
+    """A click on a title sorts the whole list by that column, the next click the other way round; the sort box
+    shows it, and choosing Date there ends it."""
+    ids = [_upload(client, _to_pdf(_colon_layout) + b"%sort" + bytes([48 + n]), f"sortme{n}.pdf") for n in range(3)]
+    try:
+        for invoice_id, total in zip(ids, ("300", "90", "1,200")):
+            app_module.store().update_fields(invoice_id, {"total": total})
+
+        def page(query):
+            html = client.get("/invoices?q=sortme&" + query).data.decode("utf-8")
+            return [int(i) for i in re.findall(r'name="ids" value="(\d+)"', html)], html
+
+        first, second, third = ids
+        assert page("")[0] == [third, second, first]
+        assert 'href="/invoices?q=sortme&amp;sort=by_total&amp;order=oldest&amp;page=1"' in page("")[1]
+        rows, html = page("sort=by_total&order=oldest")
+        assert rows == [second, first, third] and 'data-dir="asc" aria-sort="ascending"' in html
+        assert '<option value="by_total" selected>Total</option>' in html and ">Ascending</option>" in html
+        assert 'sort=by_total&amp;order=newest&amp;page=1"' in html  # the next click
+        rows, html = page("sort=by_total&order=newest")
+        assert rows == [third, first, second] and 'data-dir="desc" aria-sort="descending"' in html
+        assert page("sort=by_total&order=newest&per=10&page=99")[0] == rows
+        rows, html = page("sort=by_secret_key")  # not a column
+        assert rows == [third, second, first] and "by_secret_key" not in html.split("<table")[0].split("<form")[-1]
+        html = client.get("/invoices?sheet=items&sort=by_amount&order=oldest").data.decode("utf-8")
+        assert '<option value="by_amount" selected>Amount</option>' in html
+        assert "entry type</th>" in page("")[1]  # worked out for each invoice: no sort
+    finally:
+        app_module.store().delete(ids)
 
 
 def test_long_lists_come_in_pages(client):
-    """Invoices: 20 rows a page, Rows per page 10 / 20 / 50 / 100 with the filters kept, a page past the end
-    shows the last page. The Data sheet, Vendors and batch tables are paged in the browser (data-pages)."""
+    """Invoices and line items: 20 rows a page, Rows per page 10 / 20 / 50 / 100 with the filters kept, a page
+    past the end shows the last page. The Vendors and batch tables are paged in the browser (data-pages)."""
     store = app_module.store()
     added = [_upload(client, _to_pdf(_colon_layout) + f"%paged {n}".encode(), f"paged{n}.pdf")
              for n in range(max(0, 12 - store.stats()["total"]))]
@@ -156,14 +217,17 @@ def test_long_lists_come_in_pages(client):
         assert last.count('name="ids"') == total - 10 * (pages - 1)
         assert '<input type="hidden" name="q" value="">' in last  # the filters stay when Rows per page changes
         assert '<option value="20" selected>' in client.get("/invoices?per=7").data.decode("utf-8")  # not offered
-        for url in ["/data", "/vendors"]:
-            assert "data-pages" in client.get(url).data.decode("utf-8"), url
+        items = client.get("/invoices?sheet=items&per=10&page=999").data.decode("utf-8")
+        size = int(re.search(r"Line items \((\d+)\)</a>", items).group(1))
+        assert size > 10 and items.count('<tr class="') == size - 10 * (-(-size // 10) - 1)
+        assert f" of {size}</span>" in items
+        assert "data-pages" in client.get("/vendors").data.decode("utf-8")
     finally:
         store.delete(added)
 
 
 def test_line_items_open_at_the_side_and_notes_are_folded(client):
-    """Line items: a button on the invoice page and 'N items' in a Data sheet row open them in a side panel
+    """Line items: a button on the invoice page and 'N items' in a row of the list open them in a side panel
     (without the script the invoice page shows them in place). Notes on an invoice are folded."""
     first = _upload(client, _to_pdf(_colon_layout) + b"%side 1", "side1.pdf")
     second = _upload(client, _to_pdf(_colon_layout) + b"%side 2", "side2.pdf")  # a possible duplicate: a note
@@ -172,10 +236,11 @@ def test_line_items_open_at_the_side_and_notes_are_folded(client):
     assert "Laptop Stand" in page and "Total of the items" in page
     assert '<details class="notes">' in page and "to check before you approve</summary>" in page
     assert "processed in" not in page.split("Technical details")[0]  # with the technical details at the end
-    sheet = client.get("/data").data.decode("utf-8")
-    assert f'data-items="{second}"' in sheet and f'data-invoice="{second}"' in sheet and 'id="sheet-drawer"' in sheet
+    sheet = client.get("/invoices").data.decode("utf-8")
+    assert f'data-items="{second}"' in sheet and f'<template id="items-{second}">' in sheet
+    assert 'id="sheet-drawer"' in sheet and "Laptop Stand" in sheet.split(f'<template id="items-{second}">')[1]
     assert f'href="/invoices/{second}#line-items"' in sheet  # without the script: the invoice page's items
-    assert 'data-all-columns="#sheet-invoices table"' in sheet and 'class="extra"' in sheet
+    assert 'data-all-columns="#invoice-table"' in sheet and 'class="extra"' in sheet
     app_module.store().delete([first, second])
 
 
@@ -319,15 +384,12 @@ def test_the_original_file_json_and_exports_are_shown_before_downloading(client)
         "attachment")
     assert client.get("/invoices/999999/view").status_code == 404
 
-    # the export buttons open the data sheet with the same filters; the downloads are there
-    listing = client.get("/invoices?company=-").data.decode("utf-8")
-    assert 'href="/data?company=-"' in listing and "/export/" not in listing
-    sheet = client.get("/data?company=-&sheet=items").data.decode("utf-8")
+    # the downloads are on the page of the invoices they have, with its filters
+    sheet = client.get("/invoices?company=-&sheet=items").data.decode("utf-8")
     assert '<option value="-" selected>No company</option>' in sheet and "/export/invoices.xlsx?company=-" in sheet
-    assert 'id="sheet-invoices" hidden' in sheet and f'href="/invoices/{invoice_id}"' in sheet
-    assert "Showing:" not in sheet  # the company is chosen in its box; a search from the list has none here
-    sheet = client.get("/data?q=view.pdf").data.decode("utf-8")
-    assert "Showing: search &#34;view.pdf&#34;" in sheet and '<input type="hidden" name="q" value="view.pdf">' in sheet
+    assert f'href="/invoices/{invoice_id}"' in sheet and "Showing:" not in sheet  # every filter is in its box
+    sheet = client.get("/invoices?batch=1&status=failed").data.decode("utf-8")
+    assert "Showing: batch #1, failed" in sheet and '<input type="hidden" name="batch" value="1">' in sheet
 
 
 def test_a_picture_saved_as_jfif_is_read(client):
@@ -374,7 +436,7 @@ def test_dashboard(client):
     assert "Recent invoices" in html and "Acme Traders Pvt Ltd<br>" in html
     # a working app, not a demo: no help texts on how the app works
     assert "How invoices flow through this app" not in html and "Purchases</strong> = bills" not in html
-    for url in ["/upload", "/data", "/invoices", "/vendors", "/companies"]:
+    for url in ["/upload", "/invoices", "/vendors", "/companies"]:
         page = client.get(url).data.decode("utf-8")
         assert "For the best results" not in page and "like a spreadsheet" not in page, url
         assert "Click a row to open" not in page and "One folder per company" not in page, url
@@ -519,14 +581,12 @@ def test_every_list_shows_when_an_invoice_was_uploaded(client, monkeypatch):
         first = _upload(client, _to_pdf(_colon_layout) + b"%when", "when.pdf")
         client.post(f"/invoices/{first}/review", data={"decision": "approved"})
     try:
-        for url in ("/invoices", "/data", "/upload", "/dashboard", f"/invoices/{first}"):
+        for url in ("/invoices", "/upload", "/dashboard", f"/invoices/{first}"):
             page = client.get(url).data.decode("utf-8")
             assert shown in page and saved not in page, url
-        for url in ("/invoices", "/data"):
-            page = client.get(url).data.decode("utf-8")
-            assert "uploaded</th>" in page and page.index("file name</th>") < page.index("uploaded</th>") < \
-                page.index("company</th>"), url
-        assert 'data-v="2026-02-01 01:30:05"' in client.get("/data").data.decode("utf-8")  # sorts by the time
+        page = client.get("/invoices").data.decode("utf-8")
+        assert page.index("file name</a></th>") < page.index("uploaded</a></th>") < page.index("company</a></th>")
+        assert "sort=by_created_at" in page  # sorts by the time
         page = client.get(f"/invoices/{first}").data.decode("utf-8")
         assert f"Uploaded {shown}" in page and page.count(shown) == 2  # and the time of the approval
         rows = list(csv.DictReader(io.StringIO(client.get("/export/invoices.csv").data.decode("utf-8-sig"))))
@@ -546,23 +606,23 @@ def test_every_list_shows_when_an_invoice_was_uploaded(client, monkeypatch):
 
 
 def test_the_lists_have_one_status_filter(client):
-    """Invoices and the Data sheet: one status choice (all / pending / approved / rejected). The Review queue is
+    """Invoices and line items: one status choice (all / pending / approved / rejected). The Review queue is
     already the list of what needs review, so it has no tick box for that; the Dashboard's 'failed' still opens
     its list."""
-    for url in ("/invoices", "/data"):
+    for url in ("/invoices", "/invoices?sheet=items"):
         page = client.get(url).data.decode("utf-8")
         assert re.findall(r'type="radio" name="rstatus" value="(\w*)"', page) == ["", "pending", "approved", "rejected"]
         assert '<select name="rstatus"' not in page and '<select name="status"' not in page
         assert page.count("Needs review only") == 1, url
     queue = client.get("/invoices?review=1").data.decode("utf-8")
     assert "Needs review only" not in queue and '<input type="hidden" name="review" value="1">' in queue
-    for url in ("/invoices?status=failed", "/data?status=failed"):
+    for url in ("/invoices?status=failed", "/invoices?status=failed&sheet=items"):
         assert '<input type="hidden" name="status" value="failed">' in client.get(url).data.decode("utf-8")
     assert '<input type="hidden" name="per" value="50">' in client.get("/invoices?per=50").data.decode("utf-8")
 
 
 def test_lists_by_date_status_and_order(client, monkeypatch):
-    """Invoices and the Data sheet: from / to (the day of the upload in India, or the invoice's date), newest or
+    """Invoices and line items: from / to (the day of the upload in India, or the invoice's date), newest or
     oldest first, by company or status, and how many of each status there are. The downloads follow the filters
     and keep the order of the uploads."""
     store, ids = app_module.store(), []
@@ -580,8 +640,8 @@ def test_lists_by_date_status_and_order(client, monkeypatch):
         def listed(query):
             html = page("/invoices?" + query)
             rows = [int(i) for i in re.findall(r'name="ids" value="(\d+)"', html)]
-            sheet = [int(i) for i in re.findall(r'<tr data-currency="\w*" data-href="/invoices/(\d+)">', page("/data?" + query))]
-            assert rows == sheet, query
+            of_items = re.findall(r'<tr class="[\w ]*" data-href="/invoices/(\d+)">', page("/invoices?sheet=items&per=100&" + query))
+            assert rows == list(dict.fromkeys(map(int, of_items))), query  # the line items of the same invoices
             counts = [int(n) for n in re.findall(r"<strong>(\d+)</strong></label>", html)]
             return rows, counts
 
@@ -598,7 +658,8 @@ def test_lists_by_date_status_and_order(client, monkeypatch):
         assert set(ids) <= set(listed(f"by=invoice&from={date}&to={date}&per=100")[0])
         assert not set(ids) & set(listed(f"by=invoice&to=2000-01-01")[0])
         for bad in ("from=soon", "to=2019-13-40", "from=0001-01-01", "to=9999-12-31", "from=", "sort=x&order=y&by=z"):
-            assert client.get("/invoices?" + bad).status_code == client.get("/data?" + bad).status_code == 200, bad
+            for sheet in ("", "sheet=items&"):
+                assert client.get("/invoices?" + sheet + bad).status_code == 200, sheet + bad
         assert 'name="from" value=""' in page("/invoices?from=soon")
 
         html = page("/invoices?" + both + "&by=invoice&sort=company&order=oldest")
@@ -606,12 +667,7 @@ def test_lists_by_date_status_and_order(client, monkeypatch):
                       '<option value="invoice" selected>', '<option value="company" selected>',
                       '<option value="oldest" selected>', "Clear filters", "No invoices found."):
             assert shown in html, shown
-        assert "Clear filters" not in page("/invoices") and "Clear filters" not in page("/data")
-
-        # the Data sheet keeps the text, the tab and the tick; its downloads have the same invoices
-        html = page("/data?" + both + "&find=day&sheet=items&review=1")
-        assert 'name="find" value="day"' in html and 'name="sheet" id="sheet-shown" value="items"' in html
-        assert re.search(r'name="review" value="1" form="list-filters" data-autosubmit checked>', html)
+        assert "Clear filters" not in page("/invoices")
         text = client.get("/export/invoices.csv?" + both + "&order=newest&sort=status").data.decode("utf-8-sig")
         assert [int(r["id"]) for r in csv.DictReader(io.StringIO(text))] == [first, second]
         assert client.get("/api/invoices?" + both).get_json()["total"] == 2

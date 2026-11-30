@@ -1,7 +1,7 @@
 """Flask web app for the invoice parser.
 
 Sidebar tabs: Dashboard (the start page), Companies, Add invoices (files, phone camera photo, paste, a folder
-on this PC), Invoices, Review queue, Data sheet, Vendors.
+on this PC), Invoices (with their line items and downloads), Review queue, Vendors.
 Data: MongoDB when MONGODB_URI is set (shared by every computer and the server), else SQLite in
 data/live (see config.py).
 JSON API: POST /api/parse, GET /api/invoices, GET /api/batches/<id>, GET /health.
@@ -39,8 +39,8 @@ from invoice_parser.exporting import TIME_COLUMNS, build_xlsx, to_csv
 from invoice_parser.notes import settled, sort_notes
 from invoice_parser.pipeline import get_parser
 from invoice_parser.scanner import FolderWatcher
-from invoice_parser.storage import (DATES, EDITABLE_FIELDS, EXPORT_COLUMNS, ITEM_COLUMNS, REVIEW_STATUSES, SORTS,
-                                    TABLE_COLUMNS, move_legacy_data_to_demo, open_store)
+from invoice_parser.storage import (AMOUNT_COLUMNS, DATES, EDITABLE_FIELDS, EXPORT_COLUMNS, ITEM_COLUMNS,
+                                    REVIEW_STATUSES, SORTS, move_legacy_data_to_demo, open_store, sort_column)
 from invoice_parser.timing import india_now, india_time
 from invoice_parser.worker import BatchWorker
 
@@ -63,18 +63,14 @@ MAX_ZIP_MEMBER = 50 * 1024 * 1024        # skip single files above 50 MB inside 
 MAX_ZIP_TOTAL = 2 * 1024 * 1024 * 1024   # stop unpacking after 2 GB (ZIP-bomb guard)
 PAGE_SIZE = 20  # rows on one page of a list; Rows per page chooses another of PAGE_SIZES
 PAGE_SIZES = (10, 20, 50, 100)
-SHEET_ROW_LIMIT = 5000  # rows shown in the browser; the Excel / CSV downloads always have everything
-MONEY_COLUMNS = {"subtotal", "tax", "discount", "shipping", "total"}
-# Wide tables show these columns first; "Show all columns" adds the others
-LIST_MAIN_COLUMNS = {"id", "file_name", "created_at", "company", "status", "review_status", "duplicate_of", "invoice_number",
-                     "invoice_date", "seller_name", "buyer_name", "currency", "total"}
-SHEET_MAIN_COLUMNS = {"id", "file_name", "created_at", "company", "entry_type", "review_status", "invoice_number", "invoice_date",
-                      "seller_name", "seller_tax_id", "buyer_name", "buyer_tax_id", "currency", "subtotal", "tax",
-                      "total"}
 COLUMN_LABELS = {"created_at": "uploaded"}  # a column's title where its name does not say it
-# the Data sheet has the time of the upload beside the file's name (the downloads keep their order)
+# The Invoices page has the time of the upload beside the file's name (the downloads keep their order)
 SHEET_COLUMNS = [c for c in EXPORT_COLUMNS if c != "created_at"]
 SHEET_COLUMNS.insert(SHEET_COLUMNS.index("file_name") + 1, "created_at")
+# It shows these columns first; "Show all columns" adds the others
+MAIN_COLUMNS = {"id", "file_name", "created_at", "company", "entry_type", "status", "review_status", "duplicate_of",
+                "invoice_number", "invoice_date", "seller_name", "seller_tax_id", "buyer_name", "buyer_tax_id",
+                "currency", "subtotal", "tax", "total"}
 EDIT_LABELS = [("invoice_number", "Invoice number"), ("invoice_date", "Invoice date"), ("due_date", "Due date"),
                ("po_number", "PO number"), ("currency", "Currency"), ("seller_name", "Seller name"),
                ("seller_tax_id", "Seller GSTIN / tax ID"), ("buyer_name", "Buyer name"),
@@ -106,7 +102,7 @@ def worker():
 
 
 # Pages that list invoices: the Back button on an invoice returns to the last one of these (with its filters).
-LIST_PAGES = {"index", "upload_page", "invoices", "data_sheet", "vendors", "batch_detail", "dashboard", "companies"}
+LIST_PAGES = {"index", "upload_page", "invoices", "vendors", "batch_detail", "dashboard", "companies"}
 
 
 # --- sign-in ---------------------------------------------------------------------------------
@@ -233,10 +229,12 @@ def _filters():
     }
 
 
-def _sorting():
-    """The order of a list: by the date of the filters, or by company or status and by that date within each."""
+def _sorting(items=False):
+    """The order of a list: by the date of the filters, by company or status and by that date within each, or by
+    one of its columns ('by_total'). items: the list of the line items."""
     sort = request.args.get("sort")
-    return {"sort": sort if sort in SORTS else SORTS[0], "newest": request.args.get("order") != "oldest"}
+    return {"sort": sort if sort in SORTS or sort_column(sort, items) else SORTS[0],
+            "newest": request.args.get("order") != "oldest"}
 
 
 def _chosen_company(value):
@@ -408,38 +406,45 @@ def upload():
 
 @app.get("/invoices")
 def invoices():
-    filters, sorting = _filters(), _sorting()
+    """The invoices the filters leave or, with ?sheet=items, their line items. Only one page of them is read; how
+    many there are and what they add up to in each currency is for all of them. The downloads have them all, in
+    the order of the uploads."""
+    items_shown = request.args.get("sheet") == "items"
+    filters, sorting = _filters(), _sorting(items_shown)
+    totals = store().totals(**filters)
+    sizes = {sheet: sum(t["count"] for t in found) for sheet, found in totals.items()}
+    sheet = "items" if items_shown else "invoices"
     per = request.args.get("per", type=int)
     per = per if per in PAGE_SIZES else PAGE_SIZE
-    page = max(1, request.args.get("page", 1, type=int))
-    total, rows = store().search(**filters, **sorting, limit=per, offset=(page - 1) * per)
-    pages = max(1, -(-total // per))
-    if page > pages:  # fewer rows now (e.g. more rows per page): the last page
-        page = pages
-        total, rows = store().search(**filters, **sorting, limit=per, offset=(page - 1) * per)
+    pages = max(1, -(-sizes[sheet] // per))
+    page = min(max(1, request.args.get("page", 1, type=int)), pages)  # past the end: the last page
+    shown = {**filters, **sorting, "limit": per, "offset": (page - 1) * per}
+    items = {}  # the line items of this page's invoices
+    if items_shown:
+        rows = store().search_items(**shown)
+    else:
+        rows = with_sides(store().search(**shown, columns=EXPORT_COLUMNS)[1], store().money_rows(),
+                          store().own_companies())
+        for item in store().search_items(ids=[r["id"] for r in rows]):
+            items.setdefault(item["invoice_id"], []).append(item)
+    sums = [(t["currency"], [(c, t[c]) for c in (*AMOUNT_COLUMNS, "amount") if t.get(c) is not None])
+            for t in totals[sheet]]
     return render_template("invoices.html", companies=store().company_names(), projects=store().project_names(),
-                           rows=rows, columns=TABLE_COLUMNS, total=total, page=page, per=per, page_sizes=PAGE_SIZES,
-                           pages=pages, filters=filters, sorting=sorting, counts=store().review_counts(**filters),
-                           stats=store().stats(), main_columns=LIST_MAIN_COLUMNS, money_columns=MONEY_COLUMNS,
-                           labels=COLUMN_LABELS, time_columns=TIME_COLUMNS)
+                           rows=rows, items=items, items_shown=items_shown, sizes=sizes, total=sizes[sheet],
+                           totals=[(currency, amounts) for currency, amounts in sums if amounts],
+                           columns=ITEM_COLUMNS if items_shown else SHEET_COLUMNS,
+                           extra_columns=set(SHEET_COLUMNS) - MAIN_COLUMNS, labels=COLUMN_LABELS,
+                           time_columns=TIME_COLUMNS, money_columns={*AMOUNT_COLUMNS, "unit_price", "amount"},
+                           yes_no_columns={"needs_review", "totals_ok", "line_items_ok", "edited"},
+                           page=page, per=per, page_sizes=PAGE_SIZES, pages=pages, filters=filters, sorting=sorting,
+                           counts=store().review_counts(**filters), stats=store().stats())
 
 
 @app.get("/data")
 def data_sheet():
-    """Spreadsheet view: every invoice (and every line item) in one table, the same rows as the Excel / CSV
-    downloads (which are always in the order of the uploads). The export buttons of the other pages open it first,
-    with their filters (company, batch, search ...); ?sheet=items shows the line items first."""
-    filters, sorting = _filters(), _sorting()
-    rows = with_sides(store().export_rows(**filters, **sorting), store().money_rows(), store().own_companies())
-    items = store().export_line_items(**filters, **sorting)
-    return render_template("data.html", rows=rows[:SHEET_ROW_LIMIT], items=items[:SHEET_ROW_LIMIT * 5],
-                           total_rows=len(rows), total_items=len(items), columns=SHEET_COLUMNS,
-                           main_columns=SHEET_MAIN_COLUMNS, labels=COLUMN_LABELS, time_columns=TIME_COLUMNS,
-                           item_columns=ITEM_COLUMNS, money_columns=MONEY_COLUMNS | {"unit_price", "amount"},
-                           yes_no_columns={"needs_review", "totals_ok", "line_items_ok", "edited"},
-                           filters=filters, sorting=sorting, counts=store().review_counts(**filters),
-                           companies=store().company_names(), projects=store().project_names(),
-                           items_first=request.args.get("sheet") == "items")
+    """The Data sheet is part of the Invoices page: its old links open there, with their filters."""
+    query = request.query_string.decode("utf-8", "replace")
+    return redirect(url_for("invoices") + (f"?{query}" if query else ""))
 
 
 _MISREAD_NUMBER = r"-?\d{1,3}(?:,\d{3}){4,}(?:\.\d+)?"  # 1,000,000,000,000 or more: a misreading, not an amount
@@ -762,7 +767,7 @@ def batch_detail(batch_id):
     if summary is None:
         abort(404)
     _, rows = store().search(batch_id=batch_id, limit=1000)
-    return render_template("batch.html", batch=summary, rows=rows, money_columns=MONEY_COLUMNS)
+    return render_template("batch.html", batch=summary, rows=rows)
 
 
 # --- the old Phone camera and Scanner pages: what they had is on the Add invoices page now ----------

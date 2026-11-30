@@ -2,12 +2,45 @@
 {% from "_company.html" import company_input, project_input with context %}
 {% from "_filters.html" import list_filters, status_tabs with context %}
 {% from "_pager.html" import pager with context %}
+
+{# A column's title: a click sorts the whole list by it, the next click the other way round. #}
+{% macro title(c, name='') -%}
+{% set sort = 'by_' ~ c %}
+<th class="{% if c in extra_columns and not name %}extra{% endif %}"
+    {%- if sorting.sort == sort %} data-dir="{{ 'desc' if sorting.newest else 'asc' }}" aria-sort="{{ 'descending' if sorting.newest else 'ascending' }}"{% endif %}>
+  {%- set name = name or labels.get(c, c.replace('_', ' ')) -%}
+  {%- if c == 'entry_type' -%}{{ name }}
+  {%- else -%}<a href="{{ url_with('invoices', sort=sort, order='newest' if sorting.sort == sort and not sorting.newest else 'oldest', page=1) }}">{{ name }}</a>
+  {%- endif -%}
+</th>
+{%- endmacro %}
+
+{% macro cell(c, v) -%}
+{% set link = c in ('id', 'invoice_id', 'duplicate_of') %}
+<td class="{% if v is number and c not in yes_no_columns and not link %}num{% endif %}{% if c in extra_columns %} extra{% endif %}"
+    {%- if v is string and v | length > 30 %} title="{{ v }}"{% endif %}>
+  {%- if v is none -%}<span class="null" title="Not found">–</span>
+  {%- elif c == 'duplicate_of' -%}<a class="dup-link" href="{{ url_for('invoice_detail', invoice_id=v) }}">#{{ v }}</a>
+  {%- elif link -%}<a href="{{ url_for('invoice_detail', invoice_id=v) }}">{{ v }}</a>
+  {%- elif c in time_columns -%}<span class="when">{{ v | shown_time }}</span>
+  {%- elif c in money_columns -%}{{ "{:,.2f}".format(v) }}
+  {%- elif c == 'quantity' and v is number and v == v | int -%}{{ v | int }}
+  {%- elif c in yes_no_columns -%}{{ 'yes' if v else 'no' }}
+  {%- elif c == 'overall_confidence' -%}{{ (v * 100) | round | int }}%
+  {%- elif c in ('status', 'review_status') -%}<span class="status {{ v }}">{{ v }}</span>
+  {%- else -%}{{ v }}{%- endif -%}
+</td>
+{%- endmacro %}
+
 {% block content %}
+{# the Review queue is the list of the invoices that need review; the Dashboard's "failed" opens with status #}
+{% set shown = [('batch #' ~ filters.batch_id) if filters.batch_id else '', filters.status or ''] | select | list %}
 <section class="card">
   <div class="result-head list-head">
     <div>
       <h1>{{ 'Review queue' if filters.review else 'Invoices' }}</h1>
       {% if stats.queued + stats.processing %}<p class="muted small">{{ stats.queued + stats.processing }} in queue</p>{% endif %}
+      {% if shown %}<p class="small"><strong>Showing: {{ shown | join(', ') }}</strong></p>{% endif %}
     </div>
     <div class="actions">
       {% if stats.failed %}
@@ -15,32 +48,53 @@
           <button class="btn secondary" type="submit">Re-process {{ stats.failed }} failed</button>
         </form>
       {% endif %}
-      <a class="btn secondary" href="{{ url_with('data_sheet') }}">Data sheet</a>
+      <details class="menu">
+        <summary class="btn">Download</summary>
+        <div class="menu-list">
+          <a href="{{ url_with('export_invoices_xlsx') }}">Invoices + line items <span class="muted small">Excel</span></a>
+          <a href="{{ url_with('export_invoices_csv') }}">Invoices <span class="muted small">CSV</span></a>
+          <a href="{{ url_with('export_line_items_csv') }}">Line items <span class="muted small">CSV</span></a>
+        </div>
+      </details>
     </div>
   </div>
 
-  {# the Review queue is the list of the invoices that need review; the Dashboard's "failed" opens with status #}
-  {% call list_filters('invoices', filters, sorting, companies, projects, ('review', 'status', 'batch', 'per')) %}
+  {% call list_filters('invoices', filters, sorting, companies, projects,
+                       ('status', 'batch', 'sheet', 'per') + (('review',) if filters.review else ())) %}
     <input type="search" name="q" value="{{ filters.q or '' }}" aria-label="Search"
-           placeholder="Search invoice no, seller, buyer, GSTIN or file name">
+           placeholder="Search invoice no, seller, buyer, GSTIN, file name, item or amount">
     <button class="btn" type="submit">Search</button>
   {% endcall %}
   <div class="list-bar">
     {{ status_tabs(filters, counts) }}
-    {% if filters.q or filters.status or filters.batch_id or filters.review_status or filters.company or filters.project
-          or filters.date_from or filters.date_to %}
+    {% if shown or filters.q or filters.review_status or filters.company or filters.project or filters.date_from
+          or filters.date_to %}
       <a class="small" href="{{ url_for('invoices', review='1' if filters.review else none) }}">Clear filters</a>
     {% endif %}
     <div class="list-options">
       {% if not filters.review %}<label class="small"><input type="checkbox" name="review" value="1" form="list-filters" data-autosubmit>
         Needs review only</label>{% endif %}
-      <label class="small" hidden><input type="checkbox" data-all-columns="#invoice-table" data-key="list">
-        Show all {{ columns | length }} columns</label>
+      {% if not items_shown %}<label class="small" hidden><input type="checkbox" data-all-columns="#invoice-table" data-key="list">
+        Show all {{ columns | length }} columns</label>{% endif %}
     </div>
   </div>
 </section>
 
-<section class="card">
+<section class="card sheet-card">
+  <div class="sheet-head">
+    <nav class="sheet-tabs" aria-label="Sheets">
+      <a class="sheet-tab{% if not items_shown %} active" aria-current="page{% endif %}" href="{{ url_with('invoices', sheet='', page=1) }}">Invoices ({{ sizes.invoices }})</a>
+      <a class="sheet-tab{% if items_shown %} active" aria-current="page{% endif %}" href="{{ url_with('invoices', sheet='items', page=1) }}">Line items ({{ sizes['items'] }})</a>
+    </nav>
+    <ul class="sheet-totals" aria-label="Totals">
+      {% for currency, sums in totals %}
+        <li><strong>{{ currency or 'No currency' }}</strong>
+          {% for name, value in sums %}<span>{{ name }} <b>{{ "{:,.2f}".format(value) }}</b></span>{% endfor %}</li>
+      {% endfor %}
+    </ul>
+  </div>
+
+  {% if not items_shown %}
   <form id="bulk-delete" class="bulk-actions" method="post" action="{{ url_for('delete_invoices') }}"
         data-confirm="Delete the selected invoices and their files? This cannot be undone.">
     {{ company_input('', id='move-company', placeholder='Company to move to') }}
@@ -51,35 +105,73 @@
             data-no-confirm disabled>Set project</button>
     <button class="btn danger" type="submit" id="bulk-delete-btn" disabled>Delete selected</button>
   </form>
-  <div class="table-wrap">
-    <table class="data" id="invoice-table">
-      <thead><tr><th class="pick"><input type="checkbox" id="pick-all" title="Select all on this page" aria-label="Select all on this page"></th>
-        {% for c in columns %}<th class="{% if c in money_columns %}num{% endif %}{% if c not in main_columns %} extra{% endif %}">{{ labels.get(c, c.replace('_', ' ')) }}</th>{% endfor %}</tr></thead>
+  {% endif %}
+
+  <div class="sheet-wrap">
+    <table class="sheet{% if not items_shown %} picks{% endif %}" id="{{ 'item-table' if items_shown else 'invoice-table' }}">
+      <thead><tr>
+        {% if not items_shown %}
+          <th class="pick"><input type="checkbox" id="pick-all" title="Select all on this page" aria-label="Select all on this page"></th>
+        {% endif %}
+        {% for c in columns %}
+          {{ title(c) }}
+          {% if loop.first and not items_shown %}{{ title('line_item_count', 'items') }}{% endif %}
+        {% endfor %}
+      </tr></thead>
       <tbody>
         {% for r in rows %}
-          <tr class="{% if r.needs_review %}review{% endif %}{% if loop.index is even %} alt{% endif %}" data-href="{{ url_for('invoice_detail', invoice_id=r.id) }}">
-            <td class="pick"><input type="checkbox" name="ids" value="{{ r.id }}" form="bulk-delete" aria-label="Select invoice {{ r.id }}"></td>
+          {% set id = r.invoice_id if items_shown else r.id %}
+          <tr class="{% if r.needs_review %}review {% endif %}{% if loop.index is even %}alt{% endif %}" data-href="{{ url_for('invoice_detail', invoice_id=id) }}">
+            {% if not items_shown %}
+              <td class="pick"><input type="checkbox" name="ids" value="{{ id }}" form="bulk-delete" aria-label="Select invoice {{ id }}"></td>
+            {% endif %}
             {% for c in columns %}
-              {% set v = r[c] %}
-              <td class="{% if c in money_columns %}num{% endif %}{% if c not in main_columns %} extra{% endif %}">
-                {%- if c == 'id' -%}<a href="{{ url_for('invoice_detail', invoice_id=v) }}">{{ v }}</a>
-                {%- elif v is none -%}<span class="null" title="Not found">–</span>
-                {%- elif c in time_columns -%}<span class="when">{{ v | shown_time }}</span>
-                {%- elif c in money_columns -%}{{ "{:,.2f}".format(v) }}
-                {%- elif c == 'overall_confidence' -%}{{ (v * 100) | round | int }}%
-                {%- elif c == 'needs_review' -%}{{ 'yes' if v else 'no' }}
-                {%- elif c == 'status' or c == 'review_status' -%}<span class="status {{ v }}">{{ v }}</span>
-                {%- elif c == 'duplicate_of' -%}<a class="dup-link" href="{{ url_for('invoice_detail', invoice_id=v) }}">#{{ v }}</a>
-                {%- else -%}{{ v }}{%- endif -%}
-              </td>
+              {{ cell(c, r[c]) }}
+              {% if loop.first and not items_shown %}
+                {% set n = items.get(id, []) | length %}
+                <td>
+                  {%- if n -%}
+                    <a class="items-link" href="{{ url_for('invoice_detail', invoice_id=id) }}#line-items" data-items="{{ id }}"
+                       data-title="Line items · invoice {{ r.invoice_number or '#%s' % id }}"
+                       data-about="{{ [r.seller_name, r.invoice_date, 'total {:,.2f} {}'.format(r.total, r.currency or '') if r.total is not none] | select | join(' · ') }}">
+                      {{- n }} item{{ 's' if n != 1 }}</a>
+                  {%- else -%}<span class="null">none</span>{%- endif -%}
+                </td>
+              {% endif %}
             {% endfor %}
           </tr>
         {% else %}
-          <tr><td colspan="{{ columns | length + 1 }}" class="muted">{{ 'No invoices found.' if stats.total else 'No invoices yet. Add some on the Add invoices page.' }}</td></tr>
+          <tr><td colspan="{{ columns | length + 2 }}" class="muted">
+            {{- ('No line items found.' if items_shown else 'No invoices found.') if stats.total else 'No invoices yet. Add some on the Add invoices page.' -}}
+          </td></tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
   {% if total > page_sizes[0] %}{{ pager('invoices', page, pages, total, per, page_sizes) }}{% endif %}
 </section>
+
+{# the line items of this page's invoices, for the side panel #}
+{% for id, list in items.items() %}
+<template id="items-{{ id }}">
+  <div class="table-wrap">
+    <table class="items-table">
+      <thead><tr><th>#</th><th>Description</th><th class="num">Qty</th><th class="num">Rate</th><th class="num">Amount</th></tr></thead>
+      <tbody>{% for i in list %}<tr>{{ cell('line_no', i.line_no | string) }}{{ cell('description', i.description) }}{{ cell('quantity', i.quantity) }}{{ cell('unit_price', i.unit_price) }}{{ cell('amount', i.amount) }}</tr>{% endfor %}</tbody>
+    </table>
+  </div>
+  <a class="btn secondary" href="{{ url_for('invoice_detail', invoice_id=id) }}">Open the invoice</a>
+</template>
+{% endfor %}
+
+<aside class="drawer" id="sheet-drawer" tabindex="-1" aria-labelledby="sheet-drawer-title" hidden>
+  <div class="drawer-head">
+    <div>
+      <h2 id="sheet-drawer-title">Line items</h2>
+      <p class="muted small" id="sheet-drawer-sub"></p>
+    </div>
+    <button type="button" class="drawer-close" aria-label="Close">&times;</button>
+  </div>
+  <div class="drawer-body" id="sheet-drawer-body"></div>
+</aside>
 {% endblock %}

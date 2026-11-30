@@ -16,8 +16,7 @@
   </p>
   {% if batch.complete %}
     <div class="actions">
-      <a class="btn" href="{{ url_for('data_sheet', batch=batch.id) }}">Data sheet</a>
-      <a class="btn secondary" href="{{ url_for('invoices', batch=batch.id) }}">Open in invoice table</a>
+      <a class="btn" href="{{ url_for('invoices', batch=batch.id) }}">Open in Invoices</a>
     </div>
   {% else %}
     <p class="muted small">Processing…</p>

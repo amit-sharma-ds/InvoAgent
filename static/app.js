@@ -27,10 +27,7 @@
     range.addEventListener("focusout", (e) => { if (!range.contains(e.relatedTarget)) apply(); });
   });
   window.addEventListener("pageshow", (e) => {  // the Back button: this page's own filters, not the choice that left it
-    if (!e.persisted) return;
-    document.querySelectorAll(".list-filters, .dash-filters").forEach((form) => form.reset());
-    const find = document.getElementById("sheet-filter");
-    if (find) find.dispatchEvent(new Event("input"));
+    if (e.persisted) document.querySelectorAll(".list-filters, .dash-filters").forEach((form) => form.reset());
   });
 
   // Whole table row is clickable (not only the id). Links, buttons and checkboxes inside keep working;
@@ -89,7 +86,7 @@
   };
 
   // Long tables (data-pages): one page of rows at a time, "1–20 of 57", Previous, page numbers 1 2 3 …, Next
-  // and Rows per page below the table. Rows a filter leaves out have data-out="1".
+  // and Rows per page below the table. (The Invoices page is read from the server a page at a time.)
   const PAGE_SIZES = [10, 20, 50, 100];
   const pageNumbers = (page, pages) => {  // the first, the last and two either side of this page; null: a gap
     const want = new Set([1, pages]);
@@ -99,7 +96,6 @@
     list.forEach((n, i) => { if (i && n > list[i - 1] + 1) out.push(null); out.push(n); });
     return out;
   };
-  const pagers = new Map();
   document.querySelectorAll("table[data-pages]").forEach((table) => {
     const body = table.tBodies[0];
     if (!body) return;
@@ -125,16 +121,13 @@
     let page = 1;
 
     const render = () => {
-      const all = [...body.rows];
-      const rows = all.filter((r) => r.dataset.out !== "1");
+      const rows = [...body.rows];
       const pages = Math.max(1, Math.ceil(rows.length / size));
       page = Math.min(Math.max(page, 1), pages);
       const first = (page - 1) * size;
-      const shown = new Set(rows.slice(first, first + size));
-      let n = 0;
-      all.forEach((r) => {
-        r.hidden = !shown.has(r);
-        if (!r.hidden) r.classList.toggle("alt", n++ % 2 === 1);
+      rows.forEach((r, i) => {
+        r.hidden = i < first || i >= first + size;
+        r.classList.toggle("alt", i % 2 === 1);
       });
       info.textContent = rows.length ? `${first + 1}–${Math.min(first + size, rows.length)} of ${rows.length}` : "No rows";
       numbers.replaceChildren(...pageNumbers(page, pages).map((n) => {
@@ -148,7 +141,7 @@
       }));
       prev.disabled = page === 1;
       next.disabled = page === pages;
-      bar.hidden = wrap.hidden || rows.length <= PAGE_SIZES[0];  // the Data sheet tab not shown: no pager
+      bar.hidden = rows.length <= PAGE_SIZES[0];
     };
     const go = (to) => {
       page = to;
@@ -163,7 +156,6 @@
       saved.set("invoagent.rows", String(size));
       go(1);
     });
-    pagers.set(table, { refresh(fromStart) { if (fromStart) page = 1; render(); } });
     render();
   });
 
@@ -188,7 +180,7 @@
     wrap.before(top);
     const fit = () => {
       inner.style.width = wrap.scrollWidth + "px";
-      top.hidden = wrap.hidden || wrap.scrollWidth <= wrap.clientWidth + 1;
+      top.hidden = wrap.scrollWidth <= wrap.clientWidth + 1;
     };
     top.addEventListener("scroll", () => { if (wrap.scrollLeft !== top.scrollLeft) wrap.scrollLeft = top.scrollLeft; });
     wrap.addEventListener("scroll", () => { if (top.scrollLeft !== wrap.scrollLeft) top.scrollLeft = wrap.scrollLeft; });
@@ -233,127 +225,24 @@
     if (!drawer) return;
     btn.hidden = false;
     btn.addEventListener("click", () => showDrawer(drawer, btn));
-    if (window.location.hash === "#" + drawer.id) showDrawer(drawer, btn);  // "Items" on the Data sheet without this script
+    if (window.location.hash === "#" + drawer.id) showDrawer(drawer, btn);  // "3 items" opened in a new tab
   });
 
-  // Data sheet: "3 items" in an invoice's row shows its line items in the side panel.
+  // Invoices: "3 items" in a row shows that invoice's line items (a template on the page) in the side panel.
   const sheetDrawer = document.getElementById("sheet-drawer");
   if (sheetDrawer) {
-    const itemsTable = document.querySelector("#sheet-items table");
-    const itemCols = itemsTable ? [...itemsTable.querySelectorAll("thead th")].map((th) => th.dataset.col) : [];
-    const invoiceCols = [...document.querySelectorAll("#sheet-invoices thead th")].map((th) => th.dataset.col);
-    const SHOW = [["line_no", "#"], ["description", "Description"], ["quantity", "Qty"], ["unit_price", "Rate"], ["amount", "Amount"]];
     document.querySelectorAll("a[data-items]").forEach((link) => {
+      const items = document.getElementById("items-" + link.dataset.items);
+      if (!items) return;
       link.addEventListener("click", (e) => {
-        if (e.ctrlKey || e.metaKey || e.shiftKey || !itemsTable) return;  // the invoice page in a new tab
+        if (e.ctrlKey || e.metaKey || e.shiftKey) return;  // the invoice page in a new tab
         e.preventDefault();
-        const id = link.dataset.items;
-        const row = link.closest("tr");
-        const text = (col) => { const i = invoiceCols.indexOf(col); return i < 0 ? "" : (row.children[i].dataset.v || ""); };
-        document.getElementById("sheet-drawer-title").textContent =
-          `Line items · invoice ${text("invoice_number") || "#" + id}`;
-        document.getElementById("sheet-drawer-sub").textContent =
-          [text("seller_name"), text("invoice_date"), text("total") && `total ${Number(text("total")).toLocaleString(undefined, { minimumFractionDigits: 2 })} ${text("currency")}`]
-            .filter(Boolean).join(" · ");
-        const table = document.createElement("table");
-        table.className = "items-table";
-        const head = table.createTHead().insertRow();
-        SHOW.forEach(([, title], i) => { const th = document.createElement("th"); th.textContent = title; if (i > 1) th.className = "num"; head.appendChild(th); });
-        const tbody = table.createTBody();
-        itemsTable.querySelectorAll(`tbody tr[data-invoice="${CSS.escape(id)}"]`).forEach((src) => {
-          const tr = tbody.insertRow();
-          SHOW.forEach(([col], i) => {
-            const from = src.children[itemCols.indexOf(col)];
-            const td = tr.insertCell();
-            td.innerHTML = from ? from.innerHTML : "";
-            if (i > 1) td.className = "num";
-          });
-        });
-        const body = document.getElementById("sheet-drawer-body");
-        body.textContent = "";
-        const open = document.createElement("a");
-        open.href = link.href.split("#")[0];
-        open.className = "btn secondary";
-        open.textContent = "Open the invoice";
-        const wrap = document.createElement("div");
-        wrap.className = "table-wrap";
-        wrap.appendChild(table);
-        body.append(wrap, open);
+        document.getElementById("sheet-drawer-title").textContent = link.dataset.title;
+        document.getElementById("sheet-drawer-sub").textContent = link.dataset.about;
+        document.getElementById("sheet-drawer-body").replaceChildren(items.content.cloneNode(true));
         showDrawer(sheetDrawer, link);
       });
     });
-  }
-
-  // Data sheet: sheet tabs, filter, sort by column, totals per currency.
-  const sheetFilter = document.getElementById("sheet-filter");
-  if (sheetFilter) {
-    const summary = document.getElementById("sheet-summary");
-    const tabs = document.querySelectorAll(".sheet-tab");
-    let active = document.querySelector(".sheet-wrap:not([hidden])") || document.getElementById("sheet-invoices");
-    const money = (n) => n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-
-    const update = () => {
-      const q = sheetFilter.value.trim().toLowerCase();
-      const table = active.querySelector("table");
-      const cols = [...table.querySelectorAll("thead th")].map((th) => th.dataset.col);
-      const moneyCols = (table.dataset.money || "").split(",").filter((c) => cols.includes(c));
-      const sums = {};
-      let shown = 0;
-      table.querySelectorAll("tbody tr").forEach((tr) => {
-        const visible = !q || tr.textContent.toLowerCase().includes(q);
-        tr.dataset.out = visible ? "" : "1";  // the pager shows one page of the rows left
-        if (!visible) return;
-        shown += 1;
-        const cur = tr.dataset.currency || "no currency";
-        sums[cur] = sums[cur] || {};
-        moneyCols.forEach((col) => {
-          const v = parseFloat(tr.children[cols.indexOf(col)].dataset.v);
-          if (!isNaN(v)) sums[cur][col] = (sums[cur][col] || 0) + v;
-        });
-      });
-      const parts = Object.entries(sums)
-        .map(([cur, s]) => `${cur}: ` + moneyCols.filter((c) => c in s).map((c) => `${c} ${money(s[c])}`).join(", "))
-        .filter((p) => p.includes(" "));
-      summary.textContent = `${shown} row${shown === 1 ? "" : "s"}` + (parts.length ? `  ·  Totals by currency → ${parts.join("  |  ")}` : "");
-      const pager = pagers.get(table);
-      if (pager) pager.refresh(true);
-    };
-
-    tabs.forEach((tab) => tab.addEventListener("click", () => {
-      tabs.forEach((t) => t.classList.toggle("active", t === tab));
-      document.querySelectorAll(".sheet-wrap").forEach((w) => { w.hidden = w.id !== tab.dataset.sheet; });
-      active = document.getElementById(tab.dataset.sheet);
-      document.getElementById("sheet-shown").value = tab.dataset.sheet === "sheet-items" ? "items" : "";  // the filters keep it
-      pagers.forEach((pager) => pager.refresh());
-      update();
-    }));
-
-    const isNumber = (s) => /^-?\d+(\.\d+)?$/.test(s);
-    document.querySelectorAll("table.sheet").forEach((table) => {
-      table.querySelectorAll("thead th").forEach((th, idx) => {
-        th.title = "Click to sort";
-        th.addEventListener("click", () => {
-          const asc = th.dataset.dir !== "asc";
-          table.querySelectorAll("thead th").forEach((h) => { delete h.dataset.dir; });
-          th.dataset.dir = asc ? "asc" : "desc";
-          const body = table.tBodies[0];
-          const rows = [...body.rows];
-          rows.sort((a, b) => {
-            const x = a.children[idx].dataset.v, y = b.children[idx].dataset.v;
-            if (x === "" || y === "") return x === y ? 0 : x === "" ? 1 : -1;  // nulls always last
-            const cmp = isNumber(x) && isNumber(y) ? parseFloat(x) - parseFloat(y)
-              : x.localeCompare(y, undefined, { numeric: true, sensitivity: "base" });
-            return asc ? cmp : -cmp;
-          });
-          rows.forEach((r) => body.appendChild(r));
-          const pager = pagers.get(table);
-          if (pager) pager.refresh(true);
-        });
-      });
-    });
-
-    sheetFilter.addEventListener("input", update);
-    update();
   }
 
   // View JSON: the invoice's data shown on the page first; Download JSON inside it saves the file

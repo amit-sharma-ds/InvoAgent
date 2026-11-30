@@ -10,7 +10,8 @@ from test_pipeline import _colon_layout, _label_only_layout, _to_pdf
 from invoice_parser.exporting import build_xlsx, to_csv
 from invoice_parser.matcher import LabelMatcher
 from invoice_parser.pipeline import InvoiceParser
-from invoice_parser.storage import DATES, EXPORT_COLUMNS, ITEM_COLUMNS, SORTS, InvoiceStore, flatten
+from invoice_parser.storage import (DATES, EXPORT_COLUMNS, ITEM_COLUMNS, SORTS, InvoiceStore, flatten,
+                                    searched_amount, sort_column)
 from invoice_parser.worker import BatchWorker
 
 # Every storage test runs on SQLite, and on MongoDB too when TEST_MONGODB_URI names a throw-away server.
@@ -232,8 +233,15 @@ def test_mongodb_store_answers_like_the_sqlite_store(tmp_path):
         checks += [lambda s, so=so, new=new, by=by, day=day: (
                        s.search(sort=so, newest=new, date_by=by, date_from=day),
                        s.search(sort=so, newest=new, date_by=by, date_to=day, limit=2, offset=1),
-                       s.export_line_items(sort=so, newest=new, date_by=by, date_from=day), s.export_rows(date_by=by))
+                       s.search_items(sort=so, newest=new, date_by=by, date_from=day), s.export_rows(date_by=by))
                    for so in SORTS for new in (True, False) for by in DATES for day in (None, "2026-01-01")]
+        checks += [lambda s, c=c, new=new: (s.search(sort=f"by_{c}", newest=new, columns=[c, "id"]),
+                                            s.search_items(sort=f"by_{c}", newest=new, limit=3, offset=1))
+                   for c in (*EXPORT_COLUMNS, *ITEM_COLUMNS) if c not in _TIMES for new in (True, False)]
+        checks += [lambda s, f=f: (s.totals(**f), s.export_rows(**f), s.export_line_items(**f))
+                   for f in ({}, {"q": "acme"}, {"q": "ITEM 1"}, {"q": "1,180"}, {"q": "2100.00"}, {"q": "(x"},
+                             {"company": "Kavya Infotech"}, {"review_status": "pending", "q": "item"},
+                             {"ids": ids[:3]}, {"ids": []})]
         checks += [lambda s, p=p, c=c, co=co, pr=pr: s.dashboard(currency=c, period=p, today=today, company=co,
                                                                   project=pr)
                    for p in ("12m", "fy", "lfy", "all") for c in (None, "INR", "USD", "XYZ")
@@ -412,9 +420,77 @@ def test_lists_by_date_and_in_every_order(store, monkeypatch):
         "pending": 2, "approved": 1, "rejected": 0}  # every status, the other filters applied
 
     assert [r["id"] for r in store.export_rows(date_by="invoice")] == [a, b, c, d, e]  # downloads: as uploaded
-    assert [r["id"] for r in store.export_rows(sort="status", newest=True)] == [e, c, b, a, d]
-    assert [i["invoice_id"] for i in store.export_line_items(sort="status", newest=True)] == [e, c, b, a, d]
+    assert [i["invoice_id"] for i in store.search_items(sort="status", newest=True)] == [e, c, b, a, d]
     assert [i["invoice_id"] for i in store.export_line_items(date_from="2026-02-02")] == [d, e]
+
+
+def test_a_list_sorted_by_a_column(store):
+    """By the title of a column: numbers as numbers, upper and lower case alike, the empty ones last."""
+    ids = []
+    for n, (number, total, seller, items) in enumerate([("N-1", 900.0, "OM TRADERS", 1), ("n-2", 10500.0, None, 2),
+                                                        (None, None, "kavya Infotech", 1)]):
+        invoice_id, _ = store.add_file(f"{n}.pdf", f"file {n}".encode(), queue=False)
+        store.save_result(invoice_id, _result(number, total, seller=seller, items=items), 5)
+        ids.append(invoice_id)
+    a, b, c = ids
+
+    def listed(column, newest):
+        return [r["id"] for r in store.search(sort=f"by_{column}", newest=newest)[1]]
+
+    assert listed("total", False) == [a, b, c] and listed("total", True) == [b, a, c]
+    assert listed("seller_name", False) == [c, a, b] and listed("seller_name", True) == [a, c, b]
+    assert listed("invoice_number", False) == [a, b, c] and listed("id", True) == [c, b, a]
+    assert listed("created_at", False) == [a, b, c]
+    assert listed("total; DROP TABLE invoices", True) == [c, b, a]  # not a column: the usual order
+    assert sort_column("by_total") == "total" and sort_column("by_amount") is None
+    assert sort_column("by_amount", items=True) == "amount" and sort_column("by_total", items=True) is None
+    assert sort_column("by_entry_type") is sort_column("total") is sort_column(None) is None
+
+    rows = store.search_items(sort="by_description", newest=True)
+    assert [(r["invoice_id"], r["description"]) for r in rows] == [
+        (b, "item 1"), (c, "item 0"), (b, "item 0"), (a, "item 0")]
+    assert store.search_items(limit=2, offset=1) == store.search_items()[1:3]
+    assert [r["invoice_id"] for r in store.search_items(ids=[c, a])] == [a, c] and store.search_items(ids=[]) == []
+
+
+def test_search_and_totals_of_a_list(store):
+    """The search box finds an invoice by its text, its amounts or an item in it; the line items found are those
+    with that text and those of an invoice found. The totals are those of all the rows, in each currency."""
+    ids = []
+    for n, (number, total, currency, seller, names) in enumerate([
+            ("KI/26/7", 1180.0, "INR", "Kavya Infotech", ["Steel racks", "Transport"]),
+            ("OT-88", 590.5, "INR", "OM TRADERS", ["Network cable"]),
+            ("US-1", 100.0, "USD", "Acme Traders", ["Steel bolts"]), ("X-9", None, None, "JP Enterprises", [])]):
+        invoice_id, _ = store.add_file(f"{n}.pdf", f"file {n}".encode(), queue=False)
+        result = _result(number, total, currency, seller=seller, tax=round(total * 18 / 118, 2) if total else None)
+        result["line_items"] = [{"description": d, "quantity": 1.0, "unit_price": 50.0, "amount": 50.0} for d in names]
+        store.save_result(invoice_id, result, 5)
+        ids.append(invoice_id)
+    a, b, c, d = ids
+
+    def found(q):
+        return ([r["id"] for r in store.export_rows(q=q)], [i["description"] for i in store.export_line_items(q=q)])
+
+    assert found("om trad") == ([b], ["Network cable"]) and found("ki/26") == ([a], ["Steel racks", "Transport"])
+    assert found("STEEL") == ([a, c], ["Steel racks", "Steel bolts"])  # only the items with that text
+    assert found("1,180") == found("1180.00") == ([a], ["Steel racks", "Transport"])
+    assert found("590.5")[0] == [b] and found("118")[0] == [] and found("50")[0] == []  # the invoice's whole amounts
+    assert found("no such text") == ([], [])
+    assert searched_amount(" 5,40,440 ") == 540440 and searched_amount("12.5") == 12.5
+    assert searched_amount("KI/26") is searched_amount("1.234") is searched_amount("") is None
+
+    totals = store.totals()
+    assert [(t["currency"], t["count"], t["total"]) for t in totals["invoices"]] == [
+        ("INR", 2, 1770.5), (None, 1, None), ("USD", 1, 100.0)]
+    assert totals["invoices"][0]["tax"] == pytest.approx(180 + 90.08) and totals["invoices"][0]["discount"] is None
+    assert totals["items"] == [{"currency": "INR", "count": 3, "amount": 150.0},
+                               {"currency": "USD", "count": 1, "amount": 50.0}]
+    steel = store.totals(q="steel")
+    assert [(t["currency"], t["count"]) for t in steel["invoices"]] == [("INR", 1), ("USD", 1)]
+    assert [(t["currency"], t["count"], t["amount"]) for t in steel["items"]] == [("INR", 1, 50.0), ("USD", 1, 50.0)]
+    assert store.totals(q="no such text") == {"invoices": [], "items": []}
+    _, rows = store.search(columns=EXPORT_COLUMNS, limit=1)
+    assert list(rows[0]) == EXPORT_COLUMNS and rows[0]["id"] == d
 
 
 def test_companies_in_the_store(store):

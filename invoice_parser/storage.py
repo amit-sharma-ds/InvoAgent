@@ -19,6 +19,7 @@ from pathlib import Path
 from . import config
 from . import normalize as nz
 from .companies import ENTRY_TYPES, MONEY_FIELDS, NO_COMPANY, NO_PROJECT, build_dashboard, known_companies
+from .exporting import TIME_COLUMNS
 from .extract import NAMED_TWICE_LABELS, REQUIRED_FIELDS, overall_confidence
 from .timing import india_days
 
@@ -138,6 +139,10 @@ EDITABLE_FIELDS = {
 REVIEW_STATUSES = ("pending", "approved", "rejected")
 SORTS = ("date", "company", "status")  # the orders of a list, each with the newest or the oldest first
 DATES = ("uploaded", "invoice")  # the date a list goes by: the upload's or the one on the invoice
+AMOUNT_COLUMNS = ("subtotal", "tax", "discount", "shipping", "total")
+# What the search box looks in, with the line items' descriptions (and the amounts, when it has one)
+SEARCH_COLUMNS = ("invoice_number", "po_number", "file_name", "company", "project", "seller_name", "seller_tax_id",
+                  "buyer_name", "buyer_tax_id")
 # Every column of the invoices table (the MongoDB store keeps the same fields).
 INVOICE_COLUMNS = [
     "id", "batch_id", "file_name", "file_sha256", "stored_path", "status", "error", "pages", "method",
@@ -338,11 +343,30 @@ def invoice_key(number):
     return re.sub(r"[^A-Z0-9]", "", (number or "").upper()) or None
 ITEM_COLUMNS = ["invoice_id", "invoice_number", "seller_name", "currency", "line_no", "description",
                 "quantity", "unit_price", "amount"]
+ITEM_FIELDS = ITEM_COLUMNS[4:]  # the line item's own columns; the others are its invoice's
 STATUSES = ("queued", "processing", "done", "failed")
 
 
 def _now():
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def sort_column(sort, items=False):
+    """The column of a list that its sort names ('by_total': total), or None. The side (entry_type) is worked out
+    after the invoices are read, so a list cannot be sorted by it."""
+    column = sort[3:] if (sort or "").startswith("by_") else None
+    return column if column != "entry_type" and column in (ITEM_COLUMNS if items else EXPORT_COLUMNS) else None
+
+
+def searched_amount(q):
+    """The amount in the search box ('5,40,440' or '540440.00'), or None."""
+    text = q.strip().replace(",", "")
+    return float(text) if re.fullmatch(r"\d{1,12}(?:\.\d{1,2})?", text) else None
+
+
+def most_first(sums):
+    """The totals of each currency, the one with the most rows first."""
+    return sorted(sums, key=lambda r: (-r["count"], r["currency"] or ""))
 
 
 def _minutes_ago(minutes):
@@ -573,9 +597,14 @@ class InvoiceStore:
     # --- reading -----------------------------------------------------------------------
     @staticmethod
     def _where(q=None, status=None, review=None, batch_id=None, review_status=None, company=None, project=None,
-               date_by=None, date_from=None, date_to=None, alias=""):
+               date_by=None, date_from=None, date_to=None, ids=None, alias="", item=""):
+        """item: the name of the line items, when the rows are line items. A search then finds the items with
+        that text in their description and all those of an invoice it finds."""
         p = f"{alias}." if alias else ""
         conds, args = [], []
+        if ids is not None:
+            conds.append(f"{p}id IN ({','.join('?' * len(ids))})")
+            args += ids
         for column, value, none in (("company", company, NO_COMPANY), ("project", project, NO_PROJECT)):
             if value == none:
                 conds.append(f"{p}{column} IS NULL")
@@ -586,10 +615,15 @@ class InvoiceStore:
             conds.append(f"COALESCE({p}review_status, 'pending') = ?")
             args.append(review_status)
         if q:
-            like = f"%{q.strip()}%"
-            conds.append(f"({p}invoice_number LIKE ? OR {p}seller_name LIKE ? OR {p}buyer_name LIKE ?"
-                         f" OR {p}file_name LIKE ? OR {p}seller_tax_id LIKE ? OR {p}buyer_tax_id LIKE ?)")
-            args += [like] * 6
+            found = [f"{p}{c} LIKE ?" for c in SEARCH_COLUMNS]
+            found.append(f"{item}.description LIKE ?" if item else
+                         f"{p}id IN (SELECT invoice_id FROM line_items WHERE description LIKE ?)")
+            args += [f"%{q.strip()}%"] * len(found)
+            amount = searched_amount(q)
+            if amount is not None:
+                found += [f"ABS({p}{c} - ?) < 0.005" for c in AMOUNT_COLUMNS]
+                args += [amount] * len(AMOUNT_COLUMNS)
+            conds.append(f"({' OR '.join(found)})")
         if status in STATUSES:
             conds.append(f"{p}status = ?")
             args.append(status)
@@ -610,13 +644,18 @@ class InvoiceStore:
         return (" WHERE " + " AND ".join(conds)) if conds else "", args
 
     @staticmethod
-    def _order(sort, newest, date_by=None, alias=""):
-        """A list's order. By company or by review status: the newest or the oldest first within each one.
-        Those without a company or an invoice date come last. No sort (the downloads): as they were uploaded,
-        which is also how they are numbered."""
+    def _order(sort, newest, date_by=None, alias="", item=""):
+        """A list's order. By company or by review status: the newest or the oldest first within each one. By a
+        column (see sort_column): from the highest (newest) or from the lowest. The empty ones come last. No sort
+        (the downloads): as they were uploaded, which is also how they are numbered."""
         p, way = f"{alias}." if alias else "", "DESC" if newest else "ASC"
-        keys = []
-        if sort == "company":
+        keys, column = [], sort_column(sort, bool(item))
+        if column in ITEM_FIELDS and item:
+            keys += [f"{item}.{column} IS NULL", f"{item}.{column} COLLATE NOCASE {way}"]
+        elif column and column not in ("id", "invoice_id", "created_at"):
+            value = f"datetime({p}{column})" if column in TIME_COLUMNS else f"{p}{column} COLLATE NOCASE"
+            keys += [f"{p}{column} IS NULL", f"{value} {way}"]
+        elif sort == "company":
             keys += [f"{p}company IS NULL", f"{p}company COLLATE NOCASE"]
         elif sort == "status":
             keys.append(f"CASE COALESCE({p}review_status, 'pending') "
@@ -625,14 +664,38 @@ class InvoiceStore:
             keys += [f"{p}invoice_date IS NULL", f"{p}invoice_date {way}"]
         return " ORDER BY " + ", ".join(keys + [f"{p}id {way}"])
 
-    def search(self, limit=50, offset=0, sort=None, newest=True, **filters):
+    def search(self, limit=50, offset=0, sort=None, newest=True, columns=TABLE_COLUMNS, **filters):
         where, args = self._where(**filters)
         order = self._order(sort, newest, filters.get("date_by"))
         with self._db() as con:
             total = con.execute(f"SELECT COUNT(*) FROM invoices{where}", args).fetchone()[0]
-            rows = con.execute(f"SELECT {', '.join(TABLE_COLUMNS)} FROM invoices{where}{order} LIMIT ? OFFSET ?",
+            rows = con.execute(f"SELECT {', '.join(columns)} FROM invoices{where}{order} LIMIT ? OFFSET ?",
                                args + [limit, offset]).fetchall()
         return total, [dict(r) for r in rows]
+
+    def search_items(self, limit=None, offset=0, sort=None, newest=False, **filters):
+        """The line items of the invoices the filters leave (limit None: all of them)."""
+        where, args = self._where(**filters, alias="i", item="li")
+        order = self._order(sort, newest, filters.get("date_by"), alias="i", item="li")
+        with self._db() as con:
+            return [dict(r) for r in con.execute(
+                "SELECT li.invoice_id, i.invoice_number, i.seller_name, i.currency, li.line_no, li.description,"
+                " li.quantity, li.unit_price, li.amount FROM line_items li JOIN invoices i ON i.id = li.invoice_id"
+                f"{where}{order}, li.line_no LIMIT ? OFFSET ?", args + [-1 if limit is None else limit, offset])]
+
+    def totals(self, **filters):
+        """How many rows a list has and what they add up to in each currency:
+        {"invoices": [{"currency", "count", "subtotal", "tax", ...}], "items": [{"currency", "count", "amount"}]}."""
+        where, args = self._where(**filters)
+        of_items, item_args = self._where(**filters, alias="i", item="li")
+        sums = ", ".join(f"SUM({c}) AS {c}" for c in AMOUNT_COLUMNS)
+        with self._db() as con:
+            invoices = con.execute(f"SELECT currency, COUNT(*) AS count, {sums} FROM invoices{where}"
+                                   " GROUP BY currency", args).fetchall()
+            items = con.execute("SELECT i.currency, COUNT(*) AS count, SUM(li.amount) AS amount FROM line_items li"
+                                f" JOIN invoices i ON i.id = li.invoice_id{of_items} GROUP BY i.currency",
+                                item_args).fetchall()
+        return {"invoices": most_first(map(dict, invoices)), "items": most_first(map(dict, items))}
 
     def review_counts(self, **filters):
         """{"pending": 2, "approved": 5, "rejected": 1}: the invoices the other filters leave."""
@@ -653,21 +716,14 @@ class InvoiceStore:
         out["line_items"] = [dict(i) for i in items]
         return out
 
-    def export_rows(self, sort=None, newest=False, **filters):
+    def export_rows(self, **filters):
         where, args = self._where(**filters)
-        order = self._order(sort, newest, filters.get("date_by"))
         with self._db() as con:
             return [dict(r) for r in con.execute(
-                f"SELECT {', '.join(EXPORT_COLUMNS)} FROM invoices{where}{order}", args)]
+                f"SELECT {', '.join(EXPORT_COLUMNS)} FROM invoices{where} ORDER BY id", args)]
 
-    def export_line_items(self, sort=None, newest=False, **filters):
-        where, args = self._where(**filters, alias="i")
-        order = self._order(sort, newest, filters.get("date_by"), alias="i")
-        with self._db() as con:
-            return [dict(r) for r in con.execute(
-                "SELECT li.invoice_id, i.invoice_number, i.seller_name, i.currency, li.line_no, li.description,"
-                " li.quantity, li.unit_price, li.amount FROM line_items li JOIN invoices i ON i.id = li.invoice_id"
-                f"{where}{order}, li.line_no", args)]
+    def export_line_items(self, **filters):
+        return self.search_items(**filters)
 
     def approved_party_names(self, tax_ids):
         """{GSTIN / tax ID: the name most often approved for it} from approved invoices (either party)."""

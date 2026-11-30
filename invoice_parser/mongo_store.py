@@ -31,8 +31,10 @@ from pathlib import Path
 
 from . import config
 from .companies import ENTRY_TYPES, MONEY_FIELDS, NO_COMPANY, NO_PROJECT, build_dashboard, known_companies
-from .storage import (EXPORT_COLUMNS, INVOICE_COLUMNS, REVIEW_STATUSES, STATUSES, TABLE_COLUMNS, _minutes_ago,
-                      _now, corrections, flatten, invoice_key)
+from .exporting import TIME_COLUMNS
+from .storage import (AMOUNT_COLUMNS, EXPORT_COLUMNS, INVOICE_COLUMNS, ITEM_FIELDS, REVIEW_STATUSES, SEARCH_COLUMNS,
+                      STATUSES, TABLE_COLUMNS, _minutes_ago, _now, corrections, flatten, invoice_key, most_first,
+                      searched_amount, sort_column)
 from .timing import india_days
 
 log = logging.getLogger(__name__)
@@ -361,8 +363,10 @@ class MongoInvoiceStore:
     # --- reading -----------------------------------------------------------------------
     @staticmethod
     def _match(q=None, status=None, review=None, batch_id=None, review_status=None, company=None, project=None,
-               date_by=None, date_from=None, date_to=None):
+               date_by=None, date_from=None, date_to=None, ids=None):
         m = {}
+        if ids is not None:
+            m["id"] = {"$in": list(ids)}
         if company:
             m["company"] = None if company == NO_COMPANY else company
         if project:  # None also finds the older invoices that have no project field at all
@@ -370,9 +374,7 @@ class MongoInvoiceStore:
         if review_status in REVIEW_STATUSES:
             m["review_status"] = {"$in": [None, "pending"]} if review_status == "pending" else review_status
         if q:
-            like = {"$regex": re.escape(q.strip()), "$options": "i"}
-            m["$or"] = [{f: like} for f in ("invoice_number", "seller_name", "buyer_name", "file_name",
-                                             "seller_tax_id", "buyer_tax_id")]
+            m["$or"] = MongoInvoiceStore._found(q)
         if status in STATUSES:
             m["status"] = status
         if review:
@@ -391,36 +393,91 @@ class MongoInvoiceStore:
         return m
 
     @staticmethod
+    def _found(q):
+        """What a search finds: one of these is enough. With one line item in each document, that item's
+        description counts (see InvoiceStore._where)."""
+        like = {"$regex": re.escape(q.strip()), "$options": "i"}
+        found = [{f: like} for f in (*SEARCH_COLUMNS, "line_items.description")]
+        amount = searched_amount(q)
+        if amount is not None:
+            found += [{f: {"$gt": amount - 0.005, "$lt": amount + 0.005}} for f in AMOUNT_COLUMNS]
+        return found
+
+    @staticmethod
     def _projection(columns):
         return {"_id": 0, **{c: 1 for c in columns}}
 
-    def _listed(self, columns, sort, newest, filters, offset=0, limit=0):
-        """The invoices the filters leave, in a list's order (see InvoiceStore._order). limit 0: all of them."""
-        match, way = self._match(**filters), -1 if newest else 1
-        by_invoice_date = sort and filters.get("date_by") == "invoice"
-        if sort not in ("company", "status") and not by_invoice_date:
-            return self.invoices.find(match, self._projection(columns)).sort("id", way).skip(offset).limit(limit)
-        keys, order = {}, {}
-        if sort == "company":
-            keys["_company"] = {"$toLower": {"$ifNull": ["$company", ""]}}
-            keys["_no_company"] = {"$eq": [{"$ifNull": ["$company", None]}, None]}  # false comes before true
-            order.update(_no_company=1, _company=1)
-        elif sort == "status":
-            keys["_status"] = {"$indexOfArray": [list(REVIEW_STATUSES), {"$ifNull": ["$review_status", "pending"]}]}
-            order.update(_status=1)
-        if by_invoice_date:
-            keys["_no_date"] = {"$eq": [{"$ifNull": ["$invoice_date", None]}, None]}
-            order.update(_no_date=1, invoice_date=way)
-        wanted = self._projection({*columns, "id", "invoice_date"})
-        steps = [{"$match": match}, {"$project": {**wanted, **keys}}, {"$sort": {**order, "id": way}}]
-        steps += [{"$skip": offset}] if offset else []
-        steps += [{"$limit": limit}] if limit else []
-        return self.invoices.aggregate(steps)
+    @staticmethod
+    def _order(sort, newest, date_by=None, items=False):
+        """(the fields a list's order needs, the order as $sort): see InvoiceStore._order."""
+        way, fields, order = -1 if newest else 1, {}, {}
 
-    def search(self, limit=50, offset=0, sort=None, newest=True, **filters):
-        total = self.invoices.count_documents(self._match(**filters))
-        return total, [self._row(d, TABLE_COLUMNS)
-                       for d in self._listed(TABLE_COLUMNS, sort, newest, filters, offset, limit)]
+        def by(name, direction):
+            value = f"${name}"
+            if name in TIME_COLUMNS:
+                value = {"$dateFromString": {"dateString": value, "onError": None, "onNull": None}}
+            else:  # upper and lower case are the same
+                value = {"$cond": [{"$eq": [{"$type": value}, "string"]}, {"$toLower": value}, value]}
+            key = name.replace(".", "_")
+            fields[f"_no_{key}"] = {"$eq": [{"$ifNull": [f"${name}", None]}, None]}  # false comes before true
+            fields[f"_by_{key}"] = value
+            order.update({f"_no_{key}": 1, f"_by_{key}": direction})
+
+        column = sort_column(sort, items)
+        if column in ITEM_FIELDS and items:
+            by(f"line_items.{column}", way)
+        elif column and column not in ("id", "invoice_id", "created_at"):
+            by(column, way)
+        elif sort == "company":
+            by("company", 1)
+        elif sort == "status":
+            fields["_status"] = {"$indexOfArray": [list(REVIEW_STATUSES), {"$ifNull": ["$review_status", "pending"]}]}
+            order["_status"] = 1
+        if sort and date_by == "invoice":
+            by("invoice_date", way)
+        return fields, {**order, "id": way}
+
+    @staticmethod
+    def _page(offset, limit):
+        return ([{"$skip": offset}] if offset else []) + ([{"$limit": limit}] if limit else [])
+
+    def search(self, limit=50, offset=0, sort=None, newest=True, columns=TABLE_COLUMNS, **filters):
+        match = self._match(**filters)
+        fields, order = self._order(sort, newest, filters.get("date_by"))
+        total, wanted = self.invoices.count_documents(match), self._projection(columns)
+        if fields:
+            docs = self.invoices.aggregate([{"$match": match}, {"$project": {**wanted, **fields}}, {"$sort": order},
+                                            *self._page(offset, limit)])
+        else:
+            docs = self.invoices.find(match, wanted).sort(list(order.items())).skip(offset).limit(limit)
+        return total, [self._row(d, columns) for d in docs]
+
+    def _item_steps(self, filters):
+        """The line items of the invoices the filters leave, one document for each, with what a search, the
+        order and the totals need."""
+        needed = {*SEARCH_COLUMNS, *AMOUNT_COLUMNS, "id", "currency", "review_status", "invoice_date", "line_items"}
+        steps = [{"$match": self._match(**filters)}, {"$project": self._projection(needed)}, {"$unwind": "$line_items"}]
+        return steps + ([{"$match": {"$or": self._found(filters["q"])}}] if filters.get("q") else [])
+
+    def search_items(self, limit=None, offset=0, sort=None, newest=False, **filters):
+        """The line items of the invoices the filters leave (limit None: all of them)."""
+        fields, order = self._order(sort, newest, filters.get("date_by"), items=True)
+        docs = self.invoices.aggregate([*self._item_steps(filters), *([{"$addFields": fields}] if fields else []),
+                                        {"$sort": {**order, "line_items.line_no": 1}}, *self._page(offset, limit)])
+        return [{"invoice_id": d["id"], **{c: d.get(c) for c in ("invoice_number", "seller_name", "currency")},
+                 **{c: d["line_items"].get(c) for c in ITEM_FIELDS}} for d in docs]
+
+    def totals(self, **filters):
+        """How many rows a list has and what they add up to in each currency (see InvoiceStore.totals)."""
+        def add_up(steps, amounts):
+            group = {"_id": {"$ifNull": ["$currency", None]}, "count": {"$sum": 1}}
+            for name, value in amounts.items():
+                group[name], group[f"{name}_n"] = _sum(value)
+            return most_first([_none_if_empty({"currency": r.pop("_id"), **r}, *amounts)
+                               for r in self.invoices.aggregate([*steps, {"$group": group}])])
+
+        return {"invoices": add_up([{"$match": self._match(**filters)}], {c: f"${c}" for c in AMOUNT_COLUMNS}),
+                "items": add_up(self._item_steps(filters), {"amount": "$line_items.amount"})}
 
     def review_counts(self, **filters):
         """{"pending": 2, "approved": 5, "rejected": 1}: the invoices the other filters leave."""
@@ -438,20 +495,12 @@ class MongoInvoiceStore:
                              for it in sorted(doc.get("line_items") or [], key=lambda it: it["line_no"])]
         return out
 
-    def export_rows(self, sort=None, newest=False, **filters):
-        return [self._row(d, EXPORT_COLUMNS) for d in self._listed(EXPORT_COLUMNS, sort, newest, filters)]
+    def export_rows(self, **filters):
+        return [self._row(d, EXPORT_COLUMNS)
+                for d in self.invoices.find(self._match(**filters), self._projection(EXPORT_COLUMNS)).sort("id", 1)]
 
-    def export_line_items(self, sort=None, newest=False, **filters):
-        out = []
-        fields = ("id", "invoice_number", "seller_name", "currency", "line_items")
-        for d in self._listed(fields, sort, newest, filters):
-            for it in sorted(d.get("line_items") or [], key=lambda it: it["line_no"]):
-                out.append({"invoice_id": d["id"], "invoice_number": d.get("invoice_number"),
-                            "seller_name": d.get("seller_name"), "currency": d.get("currency"),
-                            "line_no": it["line_no"], "description": it.get("description"),
-                            "quantity": it.get("quantity"), "unit_price": it.get("unit_price"),
-                            "amount": it.get("amount")})
-        return out
+    def export_line_items(self, **filters):
+        return self.search_items(**filters)
 
     def _status_counts(self, match):
         counts = dict.fromkeys(STATUSES, 0)

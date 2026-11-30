@@ -213,7 +213,7 @@ def side_seen_by(row, company, gstins):
 
 
 def with_sides(rows, money_rows, own=()):
-    """Rows (exports, data sheet) with 'entry_type' set to the side the invoice counts on."""
+    """Rows (the Invoices page, exports) with 'entry_type' set to the side the invoice counts on."""
     gstins = company_gstins(money_rows, own)
     for r in rows:
         r["entry_type"] = side_of(r, gstins.get(r.get("company")))

@@ -1,5 +1,6 @@
-{# The filters of the Invoices list, the Review queue and the Data sheet: company, project, dates, the search box
-   (the caller's) and the order. A choice applies at once; keep: what else is in the address and stays there. #}
+{# The filters of the Invoices page and the Review queue: company, project, dates, the search box (the caller's)
+   and the order, also by a column whose title was clicked. A choice applies at once; keep: what else is in the
+   address and stays there. #}
 {% macro list_filters(endpoint, filters, sorting, companies, projects, keep=()) -%}
 <form class="list-filters" id="list-filters" method="get" action="{{ url_for(endpoint) }}" autocomplete="off">
   <div class="filter-fields">
@@ -32,17 +33,19 @@
         <input type="date" name="to" value="{{ filters.date_to or '' }}"{% if filters.date_from %} min="{{ filters.date_from }}"{% endif %}></label>
     </div>
   </div>
+  {% set column = sorting.sort[3:] if sorting.sort.startswith('by_') else '' %}
   <div class="filter-search">
     {{ caller() }}
     <div class="filter-order">
       <label>Sort by
         <select name="sort" data-autosubmit>
           {% for s in ('date', 'company', 'status') %}<option value="{{ s }}" {% if sorting.sort == s %}selected{% endif %}>{{ s | capitalize }}</option>{% endfor %}
+          {% if column %}<option value="{{ sorting.sort }}" selected>{{ labels.get(column, column.replace('_', ' ')) | capitalize }}</option>{% endif %}
         </select>
       </label>
-      <select name="order" aria-label="Newest or oldest first" data-autosubmit>
-        <option value="newest">Newest</option>
-        <option value="oldest" {% if not sorting.newest %}selected{% endif %}>Oldest</option>
+      <select name="order" aria-label="Order" data-autosubmit>
+        <option value="newest">{{ 'Descending' if column else 'Newest' }}</option>
+        <option value="oldest" {% if not sorting.newest %}selected{% endif %}>{{ 'Ascending' if column else 'Oldest' }}</option>
       </select>
     </div>
   </div>
