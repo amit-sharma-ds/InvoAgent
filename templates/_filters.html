@@ -1,0 +1,62 @@
+{# The filters of the Invoices list, the Review queue and the Data sheet: company, project, dates, the search box
+   (the caller's) and the order. A choice applies at once; keep: what else is in the address and stays there. #}
+{% macro list_filters(endpoint, filters, sorting, companies, projects, keep=()) -%}
+<form class="list-filters" id="list-filters" method="get" action="{{ url_for(endpoint) }}" autocomplete="off">
+  <div class="filter-fields">
+    <label>Company
+      <select name="company" data-autosubmit>
+        <option value="">All companies</option>
+        {% for c in companies %}<option value="{{ c }}" {% if filters.company == c %}selected{% endif %}>{{ c }}</option>{% endfor %}
+        <option value="{{ NO_COMPANY }}" {% if filters.company == NO_COMPANY %}selected{% endif %}>No company</option>
+      </select>
+    </label>
+    {% if projects or filters.project %}
+    <label>Project
+      <select name="project" data-autosubmit>
+        <option value="">All projects</option>
+        {% for p in projects %}<option value="{{ p }}" {% if filters.project == p %}selected{% endif %}>{{ p }}</option>{% endfor %}
+        <option value="{{ NO_PROJECT }}" {% if filters.project == NO_PROJECT %}selected{% endif %}>No project</option>
+      </select>
+    </label>
+    {% endif %}
+    <label>Date
+      <select name="by" data-autosubmit>
+        <option value="uploaded">Upload date</option>
+        <option value="invoice" {% if filters.date_by == 'invoice' %}selected{% endif %}>Invoice date</option>
+      </select>
+    </label>
+    <div class="date-range">
+      <label>From
+        <input type="date" name="from" value="{{ filters.date_from or '' }}"{% if filters.date_to %} max="{{ filters.date_to }}"{% endif %}></label>
+      <label>To
+        <input type="date" name="to" value="{{ filters.date_to or '' }}"{% if filters.date_from %} min="{{ filters.date_from }}"{% endif %}></label>
+    </div>
+  </div>
+  <div class="filter-search">
+    {{ caller() }}
+    <div class="filter-order">
+      <label>Sort by
+        <select name="sort" data-autosubmit>
+          {% for s in ('date', 'company', 'status') %}<option value="{{ s }}" {% if sorting.sort == s %}selected{% endif %}>{{ s | capitalize }}</option>{% endfor %}
+        </select>
+      </label>
+      <select name="order" aria-label="Newest or oldest first" data-autosubmit>
+        <option value="newest">Newest</option>
+        <option value="oldest" {% if not sorting.newest %}selected{% endif %}>Oldest</option>
+      </select>
+    </div>
+  </div>
+  {% for name in keep if request.args.get(name) %}<input type="hidden" name="{{ name }}" value="{{ request.args[name] }}">{% endfor %}
+</form>
+{%- endmacro %}
+
+{# The invoices of each review status, the other filters applied: a click shows only those. #}
+{% macro status_tabs(filters, counts) -%}
+<div class="status-tabs" role="radiogroup" aria-label="Status">
+  {% for s, n in [('', counts.values() | sum)] + (counts.items() | list) %}
+    <input class="vh" type="radio" name="rstatus" value="{{ s }}" id="rstatus-{{ s or 'all' }}" form="list-filters"
+           data-autosubmit {% if s == (filters.review_status or '') %}checked{% endif %}>
+    <label class="status-tab {{ s or 'all' }}" for="rstatus-{{ s or 'all' }}">{{ (s or 'all') | capitalize }} <strong>{{ n }}</strong></label>
+  {% endfor %}
+</div>
+{%- endmacro %}

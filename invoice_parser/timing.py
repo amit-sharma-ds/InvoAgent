@@ -15,5 +15,13 @@ def india_time(value):
     return when.replace(tzinfo=IST) if when.tzinfo is None else when.astimezone(IST)
 
 
+def india_days(first, last):
+    """The days in India from first to last ('2026-02-01') as (start, end) in UTC, the end being the midnight
+    after the last day. None where there is no limit."""
+    def midnight(day, after=0):
+        return day and (datetime.fromisoformat(day).replace(tzinfo=IST) + timedelta(days=after)).astimezone(timezone.utc)
+    return midnight(first), midnight(last, 1)
+
+
 def india_now():
     return datetime.now(IST)

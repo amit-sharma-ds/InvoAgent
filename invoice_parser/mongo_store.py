@@ -33,6 +33,7 @@ from . import config
 from .companies import ENTRY_TYPES, MONEY_FIELDS, NO_COMPANY, NO_PROJECT, build_dashboard, known_companies
 from .storage import (EXPORT_COLUMNS, INVOICE_COLUMNS, REVIEW_STATUSES, STATUSES, TABLE_COLUMNS, _minutes_ago,
                       _now, corrections, flatten, invoice_key)
+from .timing import india_days
 
 log = logging.getLogger(__name__)
 
@@ -359,7 +360,8 @@ class MongoInvoiceStore:
 
     # --- reading -----------------------------------------------------------------------
     @staticmethod
-    def _match(q=None, status=None, review=None, batch_id=None, review_status=None, company=None, project=None):
+    def _match(q=None, status=None, review=None, batch_id=None, review_status=None, company=None, project=None,
+               date_by=None, date_from=None, date_to=None):
         m = {}
         if company:
             m["company"] = None if company == NO_COMPANY else company
@@ -377,18 +379,55 @@ class MongoInvoiceStore:
             m["needs_review"] = 1
         if batch_id:
             m["batch_ids"] = int(batch_id)
+        if date_by == "invoice":
+            days = {op: day for op, day in (("$gte", date_from), ("$lte", date_to)) if day}
+            if days:
+                m["invoice_date"] = days
+        else:  # the day in India, whatever zone the time was saved in
+            uploaded = {"$dateFromString": {"dateString": "$created_at", "onError": None, "onNull": None}}
+            limits = [{op: [uploaded, when]} for op, when in zip(("$gte", "$lt"), india_days(date_from, date_to)) if when]
+            if limits:
+                m["$expr"] = {"$and": [{"$ne": [uploaded, None]}, *limits]}
         return m
 
     @staticmethod
     def _projection(columns):
         return {"_id": 0, **{c: 1 for c in columns}}
 
-    def search(self, q=None, status=None, review=None, batch_id=None, review_status=None, company=None,
-               project=None, limit=50, offset=0):
-        m = self._match(q, status, review, batch_id, review_status, company, project)
-        total = self.invoices.count_documents(m)
-        docs = self.invoices.find(m, self._projection(TABLE_COLUMNS)).sort("id", -1).skip(offset).limit(limit)
-        return total, [self._row(d, TABLE_COLUMNS) for d in docs]
+    def _listed(self, columns, sort, newest, filters, offset=0, limit=0):
+        """The invoices the filters leave, in a list's order (see InvoiceStore._order). limit 0: all of them."""
+        match, way = self._match(**filters), -1 if newest else 1
+        by_invoice_date = sort and filters.get("date_by") == "invoice"
+        if sort not in ("company", "status") and not by_invoice_date:
+            return self.invoices.find(match, self._projection(columns)).sort("id", way).skip(offset).limit(limit)
+        keys, order = {}, {}
+        if sort == "company":
+            keys["_company"] = {"$toLower": {"$ifNull": ["$company", ""]}}
+            keys["_no_company"] = {"$eq": [{"$ifNull": ["$company", None]}, None]}  # false comes before true
+            order.update(_no_company=1, _company=1)
+        elif sort == "status":
+            keys["_status"] = {"$indexOfArray": [list(REVIEW_STATUSES), {"$ifNull": ["$review_status", "pending"]}]}
+            order.update(_status=1)
+        if by_invoice_date:
+            keys["_no_date"] = {"$eq": [{"$ifNull": ["$invoice_date", None]}, None]}
+            order.update(_no_date=1, invoice_date=way)
+        wanted = self._projection({*columns, "id", "invoice_date"})
+        steps = [{"$match": match}, {"$project": {**wanted, **keys}}, {"$sort": {**order, "id": way}}]
+        steps += [{"$skip": offset}] if offset else []
+        steps += [{"$limit": limit}] if limit else []
+        return self.invoices.aggregate(steps)
+
+    def search(self, limit=50, offset=0, sort=None, newest=True, **filters):
+        total = self.invoices.count_documents(self._match(**filters))
+        return total, [self._row(d, TABLE_COLUMNS)
+                       for d in self._listed(TABLE_COLUMNS, sort, newest, filters, offset, limit)]
+
+    def review_counts(self, **filters):
+        """{"pending": 2, "approved": 5, "rejected": 1}: the invoices the other filters leave."""
+        found = {r["_id"]: r["n"] for r in self.invoices.aggregate([
+            {"$match": self._match(**{**filters, "review_status": None})},
+            {"$group": {"_id": {"$ifNull": ["$review_status", "pending"]}, "n": {"$sum": 1}}}])}
+        return {s: found.get(s, 0) for s in REVIEW_STATUSES}
 
     def get(self, invoice_id):
         doc = self.invoices.find_one({"id": invoice_id}, {"_id": 0})
@@ -399,18 +438,13 @@ class MongoInvoiceStore:
                              for it in sorted(doc.get("line_items") or [], key=lambda it: it["line_no"])]
         return out
 
-    def export_rows(self, q=None, status=None, review=None, batch_id=None, review_status=None, company=None,
-                    project=None):
-        m = self._match(q, status, review, batch_id, review_status, company, project)
-        return [self._row(d, EXPORT_COLUMNS)
-                for d in self.invoices.find(m, self._projection(EXPORT_COLUMNS)).sort("id", 1)]
+    def export_rows(self, sort=None, newest=False, **filters):
+        return [self._row(d, EXPORT_COLUMNS) for d in self._listed(EXPORT_COLUMNS, sort, newest, filters)]
 
-    def export_line_items(self, q=None, status=None, review=None, batch_id=None, review_status=None,
-                          company=None, project=None):
-        m = self._match(q, status, review, batch_id, review_status, company, project)
+    def export_line_items(self, sort=None, newest=False, **filters):
         out = []
-        fields = {"_id": 0, "id": 1, "invoice_number": 1, "seller_name": 1, "currency": 1, "line_items": 1}
-        for d in self.invoices.find(m, fields).sort("id", 1):
+        fields = ("id", "invoice_number", "seller_name", "currency", "line_items")
+        for d in self._listed(fields, sort, newest, filters):
             for it in sorted(d.get("line_items") or [], key=lambda it: it["line_no"]):
                 out.append({"invoice_id": d["id"], "invoice_number": d.get("invoice_number"),
                             "seller_name": d.get("seller_name"), "currency": d.get("currency"),

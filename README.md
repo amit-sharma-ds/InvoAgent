@@ -63,9 +63,9 @@ Every page has a **left sidebar** with one tab per job, so new features always g
 | **Projects** (on the Dashboard) | A bill can be put in a project: on the Add invoices page (for the whole upload, offered again next time), on the invoice page, or for the bills selected in the Invoices list (**Set project**). One project can run in several of your companies. The Dashboard's **Project-wise** part shows each project's sales, purchases and **margin, all without GST** (GST is passed on or claimed back); a bill whose GST was not found counts with its whole total and the table says so. Choose a project at the top to see only its bills. With all companies shown, a bill from one of your companies to another is left out (the money stays inside the group; the page says how many), so a project's margin is the client's payment minus the outside suppliers' bills; each company's own books (one company chosen on the Dashboard) still count it as the seller's sale and the buyer's purchase |
 | **Companies** | **Your companies** (typed once, with their GSTINs if wanted): a bill where one of them is the seller is a sale, where it is the buyer a purchase (a bill from one of them to another is the seller's sale), and every invoice goes into the folder of the company it names. One folder per company: invoices, purchases, sales, the company's own GSTIN (typed, or found from its invoices), and Open / Dashboard / Data sheet / Files (ZIP) |
 | **Add invoices** | One place for everything: pick the company, then drop or choose PDFs, photos, a ZIP or a whole folder, take photos with the phone camera, or paste a copied picture (Ctrl+V, read straight away). The files are listed (thumbnail, size, remove) before they are sent with a progress bar; one invoice opens at once, more go to a background batch. On a PC (not on a web server) the new files of a folder, such as an office scanner's, can be imported by themselves: give the folder's path; each file then moves to its `imported` folder |
-| **Invoices** | Every invoice with the date and time it was uploaded (Indian time, also on its own page, under Recent uploads and in the Data sheet and the downloads). Search and filter them (company, project, status, needs review), move the selected ones to a company or a project, Excel / CSV export |
+| **Invoices** | Every invoice with the date and time it was uploaded (Indian time, also on its own page, under Recent uploads and in the Data sheet and the downloads). Filter them by company, project and date (**From** / **To**, of the upload or of the invoice), search them, and sort them by date, company or status with the newest or the oldest first; a choice applies at once. **All / Pending / Approved / Rejected** show how many there are of each, and a click shows only those. Move the selected ones to a company or a project, Excel / CSV export |
 | **Review queue** | Only the invoices a person must check: low confidence, failed checks, missing fields or a possible duplicate |
-| **Data sheet** | Spreadsheet view of all invoices and line items, sort, filter, totals per currency, Excel / CSV. **N items** in an invoice's row shows its line items in a side panel |
+| **Data sheet** | Spreadsheet view of all invoices and line items with the same filters, totals per currency, Excel / CSV. **N items** in an invoice's row shows its line items in a side panel |
 | **Vendors** | Every seller with GSTIN, invoice count, total billed and last invoice date |
 
 On a narrow screen (phone) the sidebar becomes a scrollable tab bar at the top.
@@ -328,8 +328,9 @@ description, quantity, unit_price, amount`.
 - **Original file, viewed first:** *Original file* opens a page that shows every page of the PDF or photo as a
   picture (also on a phone, whose browser cannot show a PDF), with a *Download* button for the file itself.
 - **Data sheet tab** (`/data`): every invoice in one spreadsheet-style table with all export columns, a second
-  sheet with every line item, click-to-sort columns, a filter box, "needs review only", and live totals per
-  currency (USD, INR, EUR ... are never added together). Download buttons give the same data as Excel or CSV.
+  sheet with every line item, the filters of the Invoices list, click-to-sort columns, a filter box for any text,
+  and live totals per currency (USD, INR, EUR ... are never added together). *Download* gives the invoices the
+  filters leave (not the text in the filter box), in the order they were uploaded, as Excel or CSV.
 
 **Where the data is stored:** in MongoDB (database `invoagent`) when `MONGODB_URI` is set, else
 `data/live/invoices.db` (SQLite). Each computer also keeps the full original files it received in
@@ -340,7 +341,7 @@ description, quantity, unit_price, amount`.
 | Method and path | What it does |
 |---|---|
 | `POST /api/parse` (form field `file`) | Saves and parses one invoice, returns all fields as JSON (`invoice_id`, `duplicate`) |
-| `GET /api/invoices?q=&status=&review=1&batch=&limit=&offset=` | Table rows as JSON |
+| `GET /api/invoices?q=&status=&review=1&batch=&by=&from=&to=&limit=&offset=` | Table rows as JSON (`by=invoice`: `from` / `to` are invoice dates, else upload dates) |
 | `GET /api/batches/<id>` | Batch progress (queued, processing, done, failed) |
 | `GET /export/invoices.xlsx`, `/export/invoices.csv`, `/export/line_items.csv` | Downloads (same filters) |
 | `GET /health` | Matcher in use, worker count, queue counts |

@@ -10,7 +10,7 @@ from test_pipeline import _colon_layout, _label_only_layout, _to_pdf
 from invoice_parser.exporting import build_xlsx, to_csv
 from invoice_parser.matcher import LabelMatcher
 from invoice_parser.pipeline import InvoiceParser
-from invoice_parser.storage import EXPORT_COLUMNS, ITEM_COLUMNS, InvoiceStore, flatten
+from invoice_parser.storage import DATES, EXPORT_COLUMNS, ITEM_COLUMNS, SORTS, InvoiceStore, flatten
 from invoice_parser.worker import BatchWorker
 
 # Every storage test runs on SQLite, and on MongoDB too when TEST_MONGODB_URI names a throw-away server.
@@ -227,7 +227,13 @@ def test_mongodb_store_answers_like_the_sqlite_store(tmp_path):
                   lambda s: s.company_counts(), lambda s: s.files_of("Kavya Infotech"), lambda s: s.files_of("-"),
                   lambda s: s.project_names(), lambda s: s.search(project="Racking"), lambda s: s.search(project="-"),
                   lambda s: s.export_rows(project="Office"), lambda s: s.export_line_items(project="Racking"),
-                  lambda s: [_without_item_ids(s.get(i)) for i in ids]]
+                  lambda s: [_without_item_ids(s.get(i)) for i in ids],
+                  lambda s: s.review_counts(), lambda s: s.review_counts(company="Kavya Infotech", review_status="approved")]
+        checks += [lambda s, so=so, new=new, by=by, day=day: (
+                       s.search(sort=so, newest=new, date_by=by, date_from=day),
+                       s.search(sort=so, newest=new, date_by=by, date_to=day, limit=2, offset=1),
+                       s.export_line_items(sort=so, newest=new, date_by=by, date_from=day), s.export_rows(date_by=by))
+                   for so in SORTS for new in (True, False) for by in DATES for day in (None, "2026-01-01")]
         checks += [lambda s, p=p, c=c, co=co, pr=pr: s.dashboard(currency=c, period=p, today=today, company=co,
                                                                   project=pr)
                    for p in ("12m", "fy", "lfy", "all") for c in (None, "INR", "USD", "XYZ")
@@ -358,6 +364,57 @@ def test_your_companies_in_the_store(store):
     assert (dash["summary"]["credit"], dash["summary"]["debit"]) == (1180.0, 236.0) and dash["own_companies"]
     store.set_own_companies([])
     assert store.own_companies() == [] and store.company_names() == ["Kavya Infotech", "OM TRADERS"]  # folders stay
+
+
+def test_lists_by_date_and_in_every_order(store, monkeypatch):
+    """The days are days in India, whatever zone a time was saved in: a web server saves UTC, a PC its own time."""
+    ids = []
+    for n, (saved, date, company) in enumerate([
+            ("2026-01-31T20:00:05+00:00", "2026-05-10", "OM TRADERS"),     # 1 Feb, 1:30 in the night
+            ("2026-02-01T09:00:00+05:30", None, "Kavya Infotech"),         # 1 Feb
+            ("2026-02-01T18:29:59+00:00", "2025-12-01", None),             # 1 Feb, a second before midnight
+            ("2026-02-01T18:30:00+00:00", "2026-05-10", "Kavya Infotech"),  # 2 Feb, midnight
+            ("2026-02-03T00:10:00+05:30", "2026-01-20", None)]):           # 3 Feb (2 Feb in UTC)
+        for module in ("storage", "mongo_store"):
+            monkeypatch.setattr(f"invoice_parser.{module}._now", lambda saved=saved: saved)
+        invoice_id, _ = store.add_file(f"{n}.pdf", f"file {n}".encode(), queue=False, company=company)
+        store.save_result(invoice_id, _result(f"N-{n}", 118.0, date=date), 5)
+        ids.append(invoice_id)
+    a, b, c, d, e = ids
+    store.set_review(a, "approved")
+    store.set_review(d, "rejected")
+
+    def listed(**chosen):
+        total, rows = store.search(**chosen)
+        assert total == len(rows)
+        return [r["id"] for r in rows]
+
+    assert listed() == listed(sort="date") == [e, d, c, b, a]
+    assert listed(sort="date", newest=False) == [a, b, c, d, e]
+    assert listed(date_from="2026-02-01", date_to="2026-02-01") == [c, b, a]
+    assert listed(date_from="2026-02-02", date_to="2026-02-02") == [d]
+    assert listed(date_from="2026-02-02") == [e, d] and listed(date_to="2026-01-31") == []
+
+    by_invoice = {"sort": "date", "date_by": "invoice"}  # no date on the invoice: last either way
+    assert listed(**by_invoice) == [d, a, e, c, b]
+    assert listed(**by_invoice, newest=False) == [c, e, a, d, b]
+    assert listed(**by_invoice, date_from="2026-01-01", date_to="2026-05-10") == [d, a, e]
+
+    assert listed(sort="company") == [d, b, a, e, c]  # A to Z, no company last, the newest first in each
+    assert listed(sort="company", newest=False) == [b, d, a, c, e]
+    assert listed(sort="company", date_by="invoice") == [d, b, a, e, c]
+    assert listed(sort="status") == [e, c, b, a, d]  # pending, approved, rejected
+    total, page = store.search(sort="status", limit=2, offset=1)
+    assert total == 5 and [r["id"] for r in page] == [c, b]
+
+    assert store.review_counts() == {"pending": 3, "approved": 1, "rejected": 1}
+    assert store.review_counts(date_to="2026-02-01", review_status="rejected") == {
+        "pending": 2, "approved": 1, "rejected": 0}  # every status, the other filters applied
+
+    assert [r["id"] for r in store.export_rows(date_by="invoice")] == [a, b, c, d, e]  # downloads: as uploaded
+    assert [r["id"] for r in store.export_rows(sort="status", newest=True)] == [e, c, b, a, d]
+    assert [i["invoice_id"] for i in store.export_line_items(sort="status", newest=True)] == [e, c, b, a, d]
+    assert [i["invoice_id"] for i in store.export_line_items(date_from="2026-02-02")] == [d, e]
 
 
 def test_companies_in_the_store(store):

@@ -1,5 +1,6 @@
 import csv
 import io
+import re
 import socket
 import zipfile
 
@@ -322,9 +323,11 @@ def test_the_original_file_json_and_exports_are_shown_before_downloading(client)
     listing = client.get("/invoices?company=-").data.decode("utf-8")
     assert 'href="/data?company=-"' in listing and "/export/" not in listing
     sheet = client.get("/data?company=-&sheet=items").data.decode("utf-8")
-    assert "Showing: company No company" in sheet and "/export/invoices.xlsx?company=-" in sheet
+    assert '<option value="-" selected>No company</option>' in sheet and "/export/invoices.xlsx?company=-" in sheet
     assert 'id="sheet-invoices" hidden' in sheet and f'href="/invoices/{invoice_id}"' in sheet
-    assert "Showing:" not in client.get("/data").data.decode("utf-8")
+    assert "Showing:" not in sheet  # the company is chosen in its box; a search from the list has none here
+    sheet = client.get("/data?q=view.pdf").data.decode("utf-8")
+    assert "Showing: search &#34;view.pdf&#34;" in sheet and '<input type="hidden" name="q" value="view.pdf">' in sheet
 
 
 def test_a_picture_saved_as_jfif_is_read(client):
@@ -543,14 +546,77 @@ def test_every_list_shows_when_an_invoice_was_uploaded(client, monkeypatch):
 
 
 def test_the_lists_have_one_status_filter(client):
-    """Invoices: one status choice (pending / approved / rejected). The Review queue is already the list of
-    what needs review, so it has no tick box for that; the Dashboard's 'failed' still opens its list."""
-    page = client.get("/invoices").data.decode("utf-8")
-    assert '<select name="rstatus"' in page and '<select name="status"' not in page
-    assert "Any review status" not in page and "Needs review only" in page
+    """Invoices and the Data sheet: one status choice (all / pending / approved / rejected). The Review queue is
+    already the list of what needs review, so it has no tick box for that; the Dashboard's 'failed' still opens
+    its list."""
+    for url in ("/invoices", "/data"):
+        page = client.get(url).data.decode("utf-8")
+        assert re.findall(r'type="radio" name="rstatus" value="(\w*)"', page) == ["", "pending", "approved", "rejected"]
+        assert '<select name="rstatus"' not in page and '<select name="status"' not in page
+        assert page.count("Needs review only") == 1, url
     queue = client.get("/invoices?review=1").data.decode("utf-8")
     assert "Needs review only" not in queue and '<input type="hidden" name="review" value="1">' in queue
-    assert '<input type="hidden" name="status" value="failed">' in client.get("/invoices?status=failed").data.decode("utf-8")
+    for url in ("/invoices?status=failed", "/data?status=failed"):
+        assert '<input type="hidden" name="status" value="failed">' in client.get(url).data.decode("utf-8")
+    assert '<input type="hidden" name="per" value="50">' in client.get("/invoices?per=50").data.decode("utf-8")
+
+
+def test_lists_by_date_status_and_order(client, monkeypatch):
+    """Invoices and the Data sheet: from / to (the day of the upload in India, or the invoice's date), newest or
+    oldest first, by company or status, and how many of each status there are. The downloads follow the filters
+    and keep the order of the uploads."""
+    store, ids = app_module.store(), []
+    for n, saved in enumerate(("2019-03-04T20:00:00+00:00", "2019-03-05T09:00:00+05:30", "2019-03-07T09:00:00+05:30")):
+        with monkeypatch.context() as m:
+            m.setattr("invoice_parser.storage._now", lambda saved=saved: saved)
+            ids.append(_upload(client, _to_pdf(_colon_layout) + b"%day" + bytes([48 + n]), f"day{n}.pdf"))
+    first, second, third = ids
+    try:
+        client.post(f"/invoices/{second}/review", data={"decision": "approved"})
+
+        def page(url):
+            return client.get(url).data.decode("utf-8")
+
+        def listed(query):
+            html = page("/invoices?" + query)
+            rows = [int(i) for i in re.findall(r'name="ids" value="(\d+)"', html)]
+            sheet = [int(i) for i in re.findall(r'<tr data-currency="\w*" data-href="/invoices/(\d+)">', page("/data?" + query))]
+            assert rows == sheet, query
+            counts = [int(n) for n in re.findall(r"<strong>(\d+)</strong></label>", html)]
+            return rows, counts
+
+        both = "from=2019-03-05&to=2019-03-06"
+        assert listed(both) == ([second, first], [2, 1, 1, 0])  # the first: 5 March, 1:30 in the night in India
+        assert listed(both + "&order=oldest") == ([first, second], [2, 1, 1, 0])
+        assert listed(both + "&rstatus=approved") == ([second], [2, 1, 1, 0])  # the other counts stay
+        assert listed(both + "&rstatus=approved&company=-&sort=company")[0] == [second]
+        assert listed("to=2019-12-31") == ([third, second, first], [3, 2, 1, 0])
+        assert listed("to=2019-12-31&sort=status") == ([third, first, second], [3, 2, 1, 0])
+        assert listed("to=2019-12-31&sort=status&order=oldest")[0] == [first, third, second]
+        assert listed("from=2019-03-08&to=2019-12-31") == ([], [0, 0, 0, 0])
+        date = store.get(first)["invoice_date"]
+        assert set(ids) <= set(listed(f"by=invoice&from={date}&to={date}&per=100")[0])
+        assert not set(ids) & set(listed(f"by=invoice&to=2000-01-01")[0])
+        for bad in ("from=soon", "to=2019-13-40", "from=0001-01-01", "to=9999-12-31", "from=", "sort=x&order=y&by=z"):
+            assert client.get("/invoices?" + bad).status_code == client.get("/data?" + bad).status_code == 200, bad
+        assert 'name="from" value=""' in page("/invoices?from=soon")
+
+        html = page("/invoices?" + both + "&by=invoice&sort=company&order=oldest")
+        for shown in ('name="from" value="2019-03-05" max="2019-03-06"', 'name="to" value="2019-03-06" min="2019-03-05"',
+                      '<option value="invoice" selected>', '<option value="company" selected>',
+                      '<option value="oldest" selected>', "Clear filters", "No invoices found."):
+            assert shown in html, shown
+        assert "Clear filters" not in page("/invoices") and "Clear filters" not in page("/data")
+
+        # the Data sheet keeps the text, the tab and the tick; its downloads have the same invoices
+        html = page("/data?" + both + "&find=day&sheet=items&review=1")
+        assert 'name="find" value="day"' in html and 'name="sheet" id="sheet-shown" value="items"' in html
+        assert re.search(r'name="review" value="1" form="list-filters" data-autosubmit checked>', html)
+        text = client.get("/export/invoices.csv?" + both + "&order=newest&sort=status").data.decode("utf-8-sig")
+        assert [int(r["id"]) for r in csv.DictReader(io.StringIO(text))] == [first, second]
+        assert client.get("/api/invoices?" + both).get_json()["total"] == 2
+    finally:
+        store.delete(ids)
 
 
 def _upload_to(client, data, name, company):

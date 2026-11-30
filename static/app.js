@@ -8,12 +8,33 @@
     });
   });
 
-  // Whole table row is clickable (not only the id). Links, buttons and checkboxes inside keep working;
-  // Ctrl/Cmd-click or the middle button opens the invoice in a new tab.
-  document.querySelectorAll("select[data-autosubmit]").forEach((sel) => {
-    sel.addEventListener("change", () => sel.form.submit());  // dashboard filters apply at once
+  // Filters of the dashboard and the lists: a choice applies at once.
+  document.querySelectorAll("[data-autosubmit]").forEach((el) => {
+    el.addEventListener("change", () => el.form.submit());
+  });
+  // From and To: applied when both boxes are left, or a moment after a change (there may be more to type or the
+  // other date to choose). Not while a date is incomplete: typing the year 2026 goes through the years 2, 20 and 202.
+  document.querySelectorAll(".date-range").forEach((range) => {
+    const boxes = [...range.querySelectorAll("input")];
+    let timer = 0;
+    const apply = () => {
+      clearTimeout(timer);
+      if (boxes.some((b) => b.validity.badInput || (b.value && b.value < "1900"))) return;
+      if (boxes.some((b) => b.value !== b.defaultValue)) boxes[0].form.submit();
+    };
+    range.addEventListener("change", () => { clearTimeout(timer); timer = setTimeout(apply, 1200); });
+    range.addEventListener("focusin", (e) => { if (range.contains(e.relatedTarget)) clearTimeout(timer); });
+    range.addEventListener("focusout", (e) => { if (!range.contains(e.relatedTarget)) apply(); });
+  });
+  window.addEventListener("pageshow", (e) => {  // the Back button: this page's own filters, not the choice that left it
+    if (!e.persisted) return;
+    document.querySelectorAll(".list-filters, .dash-filters").forEach((form) => form.reset());
+    const find = document.getElementById("sheet-filter");
+    if (find) find.dispatchEvent(new Event("input"));
   });
 
+  // Whole table row is clickable (not only the id). Links, buttons and checkboxes inside keep working;
+  // Ctrl/Cmd-click or the middle button opens the invoice in a new tab.
   document.querySelectorAll("tr[data-href], li[data-href]").forEach((tr) => {
     tr.tabIndex = 0;
     const open = (newTab) => { if (newTab) window.open(tr.dataset.href, "_blank"); else window.location = tr.dataset.href; };
@@ -266,7 +287,6 @@
   // Data sheet: sheet tabs, filter, sort by column, totals per currency.
   const sheetFilter = document.getElementById("sheet-filter");
   if (sheetFilter) {
-    const reviewBox = document.getElementById("sheet-review");
     const summary = document.getElementById("sheet-summary");
     const tabs = document.querySelectorAll(".sheet-tab");
     let active = document.querySelector(".sheet-wrap:not([hidden])") || document.getElementById("sheet-invoices");
@@ -274,14 +294,13 @@
 
     const update = () => {
       const q = sheetFilter.value.trim().toLowerCase();
-      const onlyReview = reviewBox.checked && active.id === "sheet-invoices";
       const table = active.querySelector("table");
       const cols = [...table.querySelectorAll("thead th")].map((th) => th.dataset.col);
       const moneyCols = (table.dataset.money || "").split(",").filter((c) => cols.includes(c));
       const sums = {};
       let shown = 0;
       table.querySelectorAll("tbody tr").forEach((tr) => {
-        const visible = (!q || tr.textContent.toLowerCase().includes(q)) && (!onlyReview || tr.dataset.review === "1");
+        const visible = !q || tr.textContent.toLowerCase().includes(q);
         tr.dataset.out = visible ? "" : "1";  // the pager shows one page of the rows left
         if (!visible) return;
         shown += 1;
@@ -304,6 +323,7 @@
       tabs.forEach((t) => t.classList.toggle("active", t === tab));
       document.querySelectorAll(".sheet-wrap").forEach((w) => { w.hidden = w.id !== tab.dataset.sheet; });
       active = document.getElementById(tab.dataset.sheet);
+      document.getElementById("sheet-shown").value = tab.dataset.sheet === "sheet-items" ? "items" : "";  // the filters keep it
       pagers.forEach((pager) => pager.refresh());
       update();
     }));
@@ -333,7 +353,6 @@
     });
 
     sheetFilter.addEventListener("input", update);
-    reviewBox.addEventListener("change", update);
     update();
   }
 

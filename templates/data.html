@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_filters.html" import list_filters, status_tabs with context %}
 
 {% macro cell(c, v, invoice_link=False, extra=False) -%}
 <td class="{% if v is number and c not in yes_no_columns %}num{% endif %}{% if extra %} extra{% endif %}" data-v="{{ '' if v is none else (v | time_key if c in time_columns else v) }}"
@@ -17,20 +18,15 @@
 
 {% block content %}
 <section class="card">
-  <div class="result-head">
+  <div class="result-head list-head">
     <div>
       <h1>Data sheet</h1>
+      {# what the page it was opened from had chosen and the filters below do not show #}
       {% set shown = [
-        ('company ' ~ ('No company' if filters.company == NO_COMPANY else filters.company)) if filters.company else '',
         ('batch #' ~ filters.batch_id) if filters.batch_id else '',
         ('search "' ~ filters.q ~ '"') if filters.q else '',
-        ('status ' ~ filters.status) if filters.status else '',
-        ('review ' ~ filters.review_status) if filters.review_status else '',
-        'needing review' if filters.review else ''] | select | list %}
-      {% if shown %}
-        <p class="small"><strong>Showing: {{ shown | join(', ') }}</strong> ·
-          <a href="{{ url_for('data_sheet') }}">All invoices</a></p>
-      {% endif %}
+        ('status ' ~ filters.status) if filters.status else ''] | select | list %}
+      {% if shown %}<p class="small"><strong>Showing: {{ shown | join(', ') }}</strong></p>{% endif %}
     </div>
     <details class="menu">
       <summary class="btn">Download</summary>
@@ -41,25 +37,39 @@
       </div>
     </details>
   </div>
-  <div class="sheet-toolbar">
+  {% call list_filters('data_sheet', filters, sorting, companies, projects, ('q', 'status', 'batch')) %}
+    <input type="search" id="sheet-filter" name="find" value="{{ request.args.get('find', '') }}" aria-label="Filter"
+           placeholder="Filter: seller, GSTIN, invoice no, file name, any text...">
+    <input type="hidden" name="sheet" id="sheet-shown" value="{{ 'items' if items_first }}">
+  {% endcall %}
+  <div class="list-bar">
+    {{ status_tabs(filters, counts) }}
+    {% if shown or filters.review or filters.review_status or filters.company or filters.project or filters.date_from
+          or filters.date_to %}
+      <a class="small" href="{{ url_for('data_sheet') }}">Clear filters</a>
+    {% endif %}
+    <div class="list-options">
+      <label class="small"><input type="checkbox" name="review" value="1" form="list-filters" data-autosubmit
+        {%- if filters.review %} checked{% endif %}> Needs review only</label>
+      <label class="small" hidden><input type="checkbox" data-all-columns="#sheet-invoices table" data-key="sheet">
+        Show all {{ columns | length }} columns</label>
+    </div>
+  </div>
+</section>
+
+<section class="card sheet-card">
+  <div class="sheet-head">
     <div class="sheet-tabs">
       <button type="button" class="sheet-tab{% if not items_first %} active{% endif %}" data-sheet="sheet-invoices">Invoices ({{ total_rows }})</button>
       <button type="button" class="sheet-tab{% if items_first %} active{% endif %}" data-sheet="sheet-items">Line items ({{ total_items }})</button>
     </div>
-    <input type="search" id="sheet-filter" placeholder="Filter: seller, GSTIN, invoice no, file name, any text...">
-    <label class="small"><input type="checkbox" id="sheet-review"> Needs review only</label>
-    <label class="small" hidden><input type="checkbox" data-all-columns="#sheet-invoices table" data-key="sheet">
-      Show all {{ columns | length }} columns</label>
+    <p class="small" id="sheet-summary"></p>
+    {% if total_rows > rows | length %}
+      <p class="small muted">First {{ rows | length }} of {{ total_rows }} shown · downloads have all</p>
+    {% endif %}
   </div>
-  <p class="small" id="sheet-summary"></p>
-  {% if total_rows > rows | length %}
-    <p class="small muted">First {{ rows | length }} of {{ total_rows }} shown · downloads have all</p>
-  {% endif %}
-</section>
-
-<section class="card sheet-card">
   {% if not rows %}
-    <p class="muted" style="padding: 16px">No invoices yet.</p>
+    <p class="muted" style="padding: 16px">{{ 'No invoices found.' if nav_stats.total else 'No invoices yet.' }}</p>
   {% endif %}
   <div class="sheet-wrap" id="sheet-invoices"{% if items_first %} hidden{% endif %}>
     <table class="sheet" data-money="subtotal,tax,discount,shipping,total" data-pages>
@@ -71,7 +81,7 @@
       </tr></thead>
       <tbody>
         {% for r in rows %}
-          <tr data-review="{{ r.needs_review or 0 }}" data-currency="{{ r.currency or '' }}" data-href="{{ url_for('invoice_detail', invoice_id=r.id) }}">
+          <tr data-currency="{{ r.currency or '' }}" data-href="{{ url_for('invoice_detail', invoice_id=r.id) }}">
             {% for c in columns %}
               {{ cell(c, r[c], c == 'id', c not in main_columns) }}
               {% if loop.first %}

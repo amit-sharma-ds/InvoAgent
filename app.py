@@ -24,8 +24,7 @@ import tempfile
 import threading
 import time
 import zipfile
-from datetime import timedelta
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from flask import (Flask, Response, abort, flash, jsonify, redirect, render_template, request,
@@ -40,8 +39,8 @@ from invoice_parser.exporting import TIME_COLUMNS, build_xlsx, to_csv
 from invoice_parser.notes import settled, sort_notes
 from invoice_parser.pipeline import get_parser
 from invoice_parser.scanner import FolderWatcher
-from invoice_parser.storage import (EDITABLE_FIELDS, EXPORT_COLUMNS, ITEM_COLUMNS, REVIEW_STATUSES, TABLE_COLUMNS,
-                                    move_legacy_data_to_demo, open_store)
+from invoice_parser.storage import (DATES, EDITABLE_FIELDS, EXPORT_COLUMNS, ITEM_COLUMNS, REVIEW_STATUSES, SORTS,
+                                    TABLE_COLUMNS, move_legacy_data_to_demo, open_store)
 from invoice_parser.timing import india_now, india_time
 from invoice_parser.worker import BatchWorker
 
@@ -210,16 +209,34 @@ def _back_to(endpoint, message, **values):
     return redirect(url_for(endpoint, **values))
 
 
+def _day(name):
+    """A day chosen in a list's filters ('2026-02-01'), or None."""
+    try:
+        day = date.fromisoformat(request.args.get(name, ""))
+    except ValueError:
+        return None
+    return day.isoformat() if 1900 <= day.year < 3000 else None
+
+
 def _filters():
     return {
         "q": request.args.get("q", "").strip() or None,
         "status": request.args.get("status") or None,
         "review": request.args.get("review") == "1",
         "batch_id": request.args.get("batch", type=int),
-        "review_status": request.args.get("rstatus") or None,
+        "review_status": request.args["rstatus"] if request.args.get("rstatus") in REVIEW_STATUSES else None,
         "company": request.args.get("company") or None,
         "project": request.args.get("project") or None,
+        "date_by": request.args["by"] if request.args.get("by") in DATES else DATES[0],
+        "date_from": _day("from"),
+        "date_to": _day("to"),
     }
+
+
+def _sorting():
+    """The order of a list: by the date of the filters, or by company or status and by that date within each."""
+    sort = request.args.get("sort")
+    return {"sort": sort if sort in SORTS else SORTS[0], "newest": request.args.get("order") != "oldest"}
 
 
 def _chosen_company(value):
@@ -391,36 +408,38 @@ def upload():
 
 @app.get("/invoices")
 def invoices():
-    filters = _filters()
+    filters, sorting = _filters(), _sorting()
     per = request.args.get("per", type=int)
     per = per if per in PAGE_SIZES else PAGE_SIZE
-    page =max(1, request.args.get("page", 1, type=int))
-    total, rows = store().search(**filters, limit=per, offset=(page - 1) * per)
+    page = max(1, request.args.get("page", 1, type=int))
+    total, rows = store().search(**filters, **sorting, limit=per, offset=(page - 1) * per)
     pages = max(1, -(-total // per))
     if page > pages:  # fewer rows now (e.g. more rows per page): the last page
         page = pages
-        total, rows = store().search(**filters, limit=per, offset=(page - 1) * per)
+        total, rows = store().search(**filters, **sorting, limit=per, offset=(page - 1) * per)
     return render_template("invoices.html", companies=store().company_names(), projects=store().project_names(),
                            rows=rows, columns=TABLE_COLUMNS, total=total, page=page, per=per, page_sizes=PAGE_SIZES,
-                           pages=pages, filters=filters, stats=store().stats(), main_columns=LIST_MAIN_COLUMNS,
-                           review_statuses=REVIEW_STATUSES, money_columns=MONEY_COLUMNS, labels=COLUMN_LABELS,
-                           time_columns=TIME_COLUMNS)
+                           pages=pages, filters=filters, sorting=sorting, counts=store().review_counts(**filters),
+                           stats=store().stats(), main_columns=LIST_MAIN_COLUMNS, money_columns=MONEY_COLUMNS,
+                           labels=COLUMN_LABELS, time_columns=TIME_COLUMNS)
 
 
 @app.get("/data")
 def data_sheet():
     """Spreadsheet view: every invoice (and every line item) in one table, the same rows as the Excel / CSV
-    downloads. The export buttons of the other pages open it first, with their filters (company, batch,
-    search ...); ?sheet=items shows the line items first."""
-    filters = _filters()
-    rows = with_sides(store().export_rows(**filters), store().money_rows(), store().own_companies())
-    items = store().export_line_items(**filters)
+    downloads (which are always in the order of the uploads). The export buttons of the other pages open it first,
+    with their filters (company, batch, search ...); ?sheet=items shows the line items first."""
+    filters, sorting = _filters(), _sorting()
+    rows = with_sides(store().export_rows(**filters, **sorting), store().money_rows(), store().own_companies())
+    items = store().export_line_items(**filters, **sorting)
     return render_template("data.html", rows=rows[:SHEET_ROW_LIMIT], items=items[:SHEET_ROW_LIMIT * 5],
                            total_rows=len(rows), total_items=len(items), columns=SHEET_COLUMNS,
                            main_columns=SHEET_MAIN_COLUMNS, labels=COLUMN_LABELS, time_columns=TIME_COLUMNS,
                            item_columns=ITEM_COLUMNS, money_columns=MONEY_COLUMNS | {"unit_price", "amount"},
                            yes_no_columns={"needs_review", "totals_ok", "line_items_ok", "edited"},
-                           filters=filters, items_first=request.args.get("sheet") == "items")
+                           filters=filters, sorting=sorting, counts=store().review_counts(**filters),
+                           companies=store().company_names(), projects=store().project_names(),
+                           items_first=request.args.get("sheet") == "items")
 
 
 _MISREAD_NUMBER = r"-?\d{1,3}(?:,\d{3}){4,}(?:\.\d+)?"  # 1,000,000,000,000 or more: a misreading, not an amount

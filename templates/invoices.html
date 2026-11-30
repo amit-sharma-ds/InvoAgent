@@ -1,72 +1,56 @@
 {% extends "base.html" %}
 {% from "_company.html" import company_input, project_input with context %}
+{% from "_filters.html" import list_filters, status_tabs with context %}
 {% from "_pager.html" import pager with context %}
 {% block content %}
 <section class="card">
-  <div class="result-head">
+  <div class="result-head list-head">
     <div>
       <h1>{{ 'Review queue' if filters.review else 'Invoices' }}</h1>
-      <p class="muted small">{{ total }} matching · {{ stats.total }} in database ·
-        {{ stats.needs_review }} need review · {{ stats.queued + stats.processing }} in queue</p>
+      {% if stats.queued + stats.processing %}<p class="muted small">{{ stats.queued + stats.processing }} in queue</p>{% endif %}
     </div>
     <div class="actions">
+      {% if stats.failed %}
+        <form method="post" action="{{ url_for('reprocess_failed') }}" class="inline">
+          <button class="btn secondary" type="submit">Re-process {{ stats.failed }} failed</button>
+        </form>
+      {% endif %}
       <a class="btn secondary" href="{{ url_with('data_sheet') }}">Data sheet</a>
     </div>
   </div>
 
-  <form class="filters" method="get" action="{{ url_for('invoices') }}">
-    <input type="search" name="q" value="{{ filters.q or '' }}"
+  {# the Review queue is the list of the invoices that need review; the Dashboard's "failed" opens with status #}
+  {% call list_filters('invoices', filters, sorting, companies, projects, ('review', 'status', 'batch', 'per')) %}
+    <input type="search" name="q" value="{{ filters.q or '' }}" aria-label="Search"
            placeholder="Search invoice no, seller, buyer, GSTIN or file name">
-    <select name="company" aria-label="Company">
-      <option value="">All companies</option>
-      {% for c in companies %}<option value="{{ c }}" {% if filters.company == c %}selected{% endif %}>{{ c }}</option>{% endfor %}
-      <option value="{{ NO_COMPANY }}" {% if filters.company == NO_COMPANY %}selected{% endif %}>No company</option>
-    </select>
-    {% if projects or filters.project %}
-    <select name="project" aria-label="Project">
-      <option value="">All projects</option>
-      {% for p in projects %}<option value="{{ p }}" {% if filters.project == p %}selected{% endif %}>{{ p }}</option>{% endfor %}
-      <option value="{{ NO_PROJECT }}" {% if filters.project == NO_PROJECT %}selected{% endif %}>No project</option>
-    </select>
-    {% endif %}
-    <select name="rstatus" aria-label="Status">
-      <option value="">All statuses</option>
-      {% for s in review_statuses %}<option value="{{ s }}" {% if filters.review_status == s %}selected{% endif %}>{{ s }}</option>{% endfor %}
-    </select>
-    {# the Review queue is the list of the invoices that need review; the Dashboard's "failed" opens with status #}
-    {% if filters.review %}<input type="hidden" name="review" value="1">
-    {% else %}<label class="small"><input type="checkbox" name="review" value="1"> Needs review only</label>{% endif %}
-    {% if filters.status %}<input type="hidden" name="status" value="{{ filters.status }}">{% endif %}
-    {% if filters.batch_id %}<input type="hidden" name="batch" value="{{ filters.batch_id }}">{% endif %}
-    <button class="btn" type="submit">Filter</button>
-    {% if filters.q or filters.status or filters.batch_id or filters.review_status or filters.company or filters.project %}
+    <button class="btn" type="submit">Search</button>
+  {% endcall %}
+  <div class="list-bar">
+    {{ status_tabs(filters, counts) }}
+    {% if filters.q or filters.status or filters.batch_id or filters.review_status or filters.company or filters.project
+          or filters.date_from or filters.date_to %}
       <a class="small" href="{{ url_for('invoices', review='1' if filters.review else none) }}">Clear filters</a>
     {% endif %}
-  </form>
-  {% if stats.failed %}
-    <form method="post" action="{{ url_for('reprocess_failed') }}" class="inline">
-      <button class="btn secondary" type="submit">Re-process {{ stats.failed }} failed</button>
-    </form>
-  {% endif %}
-</section>
-
-<section class="card">
-  <div class="result-head">
-    <div>
+    <div class="list-options">
+      {% if not filters.review %}<label class="small"><input type="checkbox" name="review" value="1" form="list-filters" data-autosubmit>
+        Needs review only</label>{% endif %}
       <label class="small" hidden><input type="checkbox" data-all-columns="#invoice-table" data-key="list">
         Show all {{ columns | length }} columns</label>
     </div>
-    <form id="bulk-delete" class="bulk-actions" method="post" action="{{ url_for('delete_invoices') }}"
-          data-confirm="Delete the selected invoices and their files? This cannot be undone.">
-      {{ company_input('', id='move-company', placeholder='Company to move to') }}
-      <button class="btn secondary" type="submit" id="bulk-move-btn" formaction="{{ url_for('move_invoices') }}"
-              data-no-confirm disabled>Move selected</button>
-      {{ project_input('', id='bulk-project', placeholder='Project (empty: none)') }}
-      <button class="btn secondary" type="submit" id="bulk-project-btn" formaction="{{ url_for('set_invoices_project') }}"
-              data-no-confirm disabled>Set project</button>
-      <button class="btn danger" type="submit" id="bulk-delete-btn" disabled>Delete selected</button>
-    </form>
   </div>
+</section>
+
+<section class="card">
+  <form id="bulk-delete" class="bulk-actions" method="post" action="{{ url_for('delete_invoices') }}"
+        data-confirm="Delete the selected invoices and their files? This cannot be undone.">
+    {{ company_input('', id='move-company', placeholder='Company to move to') }}
+    <button class="btn secondary" type="submit" id="bulk-move-btn" formaction="{{ url_for('move_invoices') }}"
+            data-no-confirm disabled>Move selected</button>
+    {{ project_input('', id='bulk-project', placeholder='Project (empty: none)') }}
+    <button class="btn secondary" type="submit" id="bulk-project-btn" formaction="{{ url_for('set_invoices_project') }}"
+            data-no-confirm disabled>Set project</button>
+    <button class="btn danger" type="submit" id="bulk-delete-btn" disabled>Delete selected</button>
+  </form>
   <div class="table-wrap">
     <table class="data" id="invoice-table">
       <thead><tr><th class="pick"><input type="checkbox" id="pick-all" title="Select all on this page" aria-label="Select all on this page"></th>
@@ -91,7 +75,7 @@
             {% endfor %}
           </tr>
         {% else %}
-          <tr><td colspan="{{ columns | length + 1 }}" class="muted">No invoices yet. Add some on the Add invoices page.</td></tr>
+          <tr><td colspan="{{ columns | length + 1 }}" class="muted">{{ 'No invoices found.' if stats.total else 'No invoices yet. Add some on the Add invoices page.' }}</td></tr>
         {% endfor %}
       </tbody>
     </table>

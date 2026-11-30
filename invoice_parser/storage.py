@@ -20,6 +20,7 @@ from . import config
 from . import normalize as nz
 from .companies import ENTRY_TYPES, MONEY_FIELDS, NO_COMPANY, NO_PROJECT, build_dashboard, known_companies
 from .extract import NAMED_TWICE_LABELS, REQUIRED_FIELDS, overall_confidence
+from .timing import india_days
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS batches (
@@ -135,6 +136,8 @@ EDITABLE_FIELDS = {
     "shipping": ("amount", ("shipping",)), "total": ("amount", ("total",)),
 }
 REVIEW_STATUSES = ("pending", "approved", "rejected")
+SORTS = ("date", "company", "status")  # the orders of a list, each with the newest or the oldest first
+DATES = ("uploaded", "invoice")  # the date a list goes by: the upload's or the one on the invoice
 # Every column of the invoices table (the MongoDB store keeps the same fields).
 INVOICE_COLUMNS = [
     "id", "batch_id", "file_name", "file_sha256", "stored_path", "status", "error", "pages", "method",
@@ -570,7 +573,7 @@ class InvoiceStore:
     # --- reading -----------------------------------------------------------------------
     @staticmethod
     def _where(q=None, status=None, review=None, batch_id=None, review_status=None, company=None, project=None,
-               alias=""):
+               date_by=None, date_from=None, date_to=None, alias=""):
         p = f"{alias}." if alias else ""
         conds, args = [], []
         for column, value, none in (("company", company, NO_COMPANY), ("project", project, NO_PROJECT)):
@@ -595,16 +598,49 @@ class InvoiceStore:
         if batch_id:
             conds.append(f"{p}id IN (SELECT invoice_id FROM batch_members WHERE batch_id = ?)")
             args.append(int(batch_id))
+        if date_by == "invoice":
+            limits = [(f"{p}invoice_date >= ?", date_from), (f"{p}invoice_date <= ?", date_to)]
+        else:  # the day in India; datetime() is UTC whatever zone the time was saved in
+            start, end = (when and f"{when:%Y-%m-%d %H:%M:%S}" for when in india_days(date_from, date_to))
+            limits = [(f"datetime({p}created_at) >= ?", start), (f"datetime({p}created_at) < ?", end)]
+        for cond, value in limits:
+            if value:
+                conds.append(cond)
+                args.append(value)
         return (" WHERE " + " AND ".join(conds)) if conds else "", args
 
-    def search(self, q=None, status=None, review=None, batch_id=None, review_status=None, company=None,
-               project=None, limit=50, offset=0):
-        where, args = self._where(q, status, review, batch_id, review_status, company, project)
+    @staticmethod
+    def _order(sort, newest, date_by=None, alias=""):
+        """A list's order. By company or by review status: the newest or the oldest first within each one.
+        Those without a company or an invoice date come last. No sort (the downloads): as they were uploaded,
+        which is also how they are numbered."""
+        p, way = f"{alias}." if alias else "", "DESC" if newest else "ASC"
+        keys = []
+        if sort == "company":
+            keys += [f"{p}company IS NULL", f"{p}company COLLATE NOCASE"]
+        elif sort == "status":
+            keys.append(f"CASE COALESCE({p}review_status, 'pending') "
+                        + " ".join(f"WHEN '{s}' THEN {n}" for n, s in enumerate(REVIEW_STATUSES)) + " END")
+        if sort and date_by == "invoice":
+            keys += [f"{p}invoice_date IS NULL", f"{p}invoice_date {way}"]
+        return " ORDER BY " + ", ".join(keys + [f"{p}id {way}"])
+
+    def search(self, limit=50, offset=0, sort=None, newest=True, **filters):
+        where, args = self._where(**filters)
+        order = self._order(sort, newest, filters.get("date_by"))
         with self._db() as con:
             total = con.execute(f"SELECT COUNT(*) FROM invoices{where}", args).fetchone()[0]
-            rows = con.execute(f"SELECT {', '.join(TABLE_COLUMNS)} FROM invoices{where}"
-                               " ORDER BY id DESC LIMIT ? OFFSET ?", args + [limit, offset]).fetchall()
+            rows = con.execute(f"SELECT {', '.join(TABLE_COLUMNS)} FROM invoices{where}{order} LIMIT ? OFFSET ?",
+                               args + [limit, offset]).fetchall()
         return total, [dict(r) for r in rows]
+
+    def review_counts(self, **filters):
+        """{"pending": 2, "approved": 5, "rejected": 1}: the invoices the other filters leave."""
+        where, args = self._where(**{**filters, "review_status": None})
+        with self._db() as con:
+            found = {r[0]: r[1] for r in con.execute(
+                f"SELECT COALESCE(review_status, 'pending'), COUNT(*) FROM invoices{where} GROUP BY 1", args)}
+        return {s: found.get(s, 0) for s in REVIEW_STATUSES}
 
     def get(self, invoice_id):
         with self._db() as con:
@@ -617,21 +653,21 @@ class InvoiceStore:
         out["line_items"] = [dict(i) for i in items]
         return out
 
-    def export_rows(self, q=None, status=None, review=None, batch_id=None, review_status=None, company=None,
-                    project=None):
-        where, args = self._where(q, status, review, batch_id, review_status, company, project)
+    def export_rows(self, sort=None, newest=False, **filters):
+        where, args = self._where(**filters)
+        order = self._order(sort, newest, filters.get("date_by"))
         with self._db() as con:
             return [dict(r) for r in con.execute(
-                f"SELECT {', '.join(EXPORT_COLUMNS)} FROM invoices{where} ORDER BY id", args)]
+                f"SELECT {', '.join(EXPORT_COLUMNS)} FROM invoices{where}{order}", args)]
 
-    def export_line_items(self, q=None, status=None, review=None, batch_id=None, review_status=None,
-                          company=None, project=None):
-        where, args = self._where(q, status, review, batch_id, review_status, company, project, alias="i")
+    def export_line_items(self, sort=None, newest=False, **filters):
+        where, args = self._where(**filters, alias="i")
+        order = self._order(sort, newest, filters.get("date_by"), alias="i")
         with self._db() as con:
             return [dict(r) for r in con.execute(
                 "SELECT li.invoice_id, i.invoice_number, i.seller_name, i.currency, li.line_no, li.description,"
                 " li.quantity, li.unit_price, li.amount FROM line_items li JOIN invoices i ON i.id = li.invoice_id"
-                f"{where} ORDER BY li.invoice_id, li.line_no", args)]
+                f"{where}{order}, li.line_no", args)]
 
     def approved_party_names(self, tax_ids):
         """{GSTIN / tax ID: the name most often approved for it} from approved invoices (either party)."""
