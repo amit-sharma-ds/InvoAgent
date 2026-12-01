@@ -167,7 +167,7 @@ th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
 .filters select { padding: 9px 8px; border: 1px solid var(--border); border-radius: 8px; font: inherit; background: #fff; }
 form.inline { display: inline; }
-/* Invoices and Review queue: company and dates, search and order, then a tab for each status */
+/* Invoices and Review / Duplicates: company and dates, search and order, then a tab for each status */
 .list-filters { display: flex; flex-direction: column; gap: 14px; margin-top: 14px; }
 .filter-fields, .date-range, .filter-search, .filter-order { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
 .filter-fields > * { flex: 1 1 170px; min-width: 0; }

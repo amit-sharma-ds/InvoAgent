@@ -64,7 +64,7 @@ Every page has a **left sidebar** with one tab per job, so new features always g
 | **Companies** | **Your companies** (typed once, with their GSTINs if wanted): a bill where one of them is the seller is a sale, where it is the buyer a purchase (a bill from one of them to another is the seller's sale), and every invoice goes into the folder of the company it names. One folder per company: invoices, purchases, sales, the company's own GSTIN (typed, or found from its invoices), and Open / Dashboard / Files (ZIP) |
 | **Add invoices** | One place for everything: pick the company, then drop or choose PDFs, photos, a ZIP or a whole folder, take photos with the phone camera, or paste a copied picture (Ctrl+V, read straight away). The files are listed (thumbnail, size, remove) before they are sent with a progress bar; one invoice opens at once, more go to a background batch. On a PC (not on a web server) the new files of a folder, such as an office scanner's, can be imported by themselves: give the folder's path; each file then moves to its `imported` folder |
 | **Invoices** | Every invoice with the date and time it was uploaded (Indian time, also on its own page, under Recent uploads and in the downloads). **Line items** next to **Invoices** shows every line item instead, **N items** in a row one invoice's items in a side panel, and above the table are the totals in each currency. Filter them by company, project and date (**From** / **To**, of the upload or of the invoice), search them (numbers, names, GSTINs, files, items, amounts), and sort them by date, company or status with the newest or the oldest first, or by any column (click its title); a choice applies at once. **All / Pending / Approved / Rejected** show how many there are of each, and a click shows only those. Move the selected ones to a company or a project or delete them; **Download** gives Excel or CSV |
-| **Review queue** | Only the invoices a person must check: low confidence, failed checks, missing fields or a possible duplicate |
+| **Review / Duplicates** | Only the invoices a person must check: low confidence, failed checks, missing fields or a possible duplicate |
 | **Vendors** | Every seller with GSTIN, invoice count, total billed and last invoice date |
 
 On a narrow screen (phone) the sidebar becomes a scrollable tab bar at the top.
@@ -134,7 +134,7 @@ being processed at that moment is not deleted.
    - **duplicate invoice**: the same invoice number from the same seller (same GSTIN, or same name) already
      exists, even as a different file or photo (`KVIN/2026-27/007` and `KVIN 2026 27 007` count as equal).
      The exact same file is never processed twice (SHA-256).
-4. **Review**: anything doubtful goes to the **Review queue**. On the invoice page a reviewer can **correct any
+4. **Review**: anything doubtful goes to **Review / Duplicates**. On the invoice page a reviewer can **correct any
    value** (the change is saved to the database, the lists and the exports, marked "corrected by reviewer"),
    then **Approve** or **Reject** with a note. "Then open the next invoice to review" walks through the queue.
 5. **Export**: Excel / CSV include `review_status`, `review_note`, `reviewed_at`, `edited` and `duplicate_of`,
@@ -678,7 +678,7 @@ the circled quantity '①' as 1). Then:
 
 Measured on look-alike bill-book forms (dummy data, three handwriting styles, each as a phone photo and as a
 scan): 95 of 100 fields (every date right), about 4-7 s per page; the rest were letters the models misread (a written '1' read
-as '7'). Handwriting varies far more than print: check handwritten invoices in the review queue before
+as '7'). Handwriting varies far more than print: check handwritten invoices in **Review / Duplicates** before
 approving them.
 
 ## Limitations

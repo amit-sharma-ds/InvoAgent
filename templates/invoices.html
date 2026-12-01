@@ -33,12 +33,12 @@
 {%- endmacro %}
 
 {% block content %}
-{# the Review queue is the list of the invoices that need review; the Dashboard's "failed" opens with status #}
+{# Review / Duplicates is the list of the invoices that need review; the Dashboard's "failed" opens with status #}
 {% set shown = [('batch #' ~ filters.batch_id) if filters.batch_id else '', filters.status or ''] | select | list %}
 <section class="card">
   <div class="result-head list-head">
     <div>
-      <h1>{{ 'Review queue' if filters.review else 'Invoices' }}</h1>
+      <h1>{{ 'Review / Duplicates' if filters.review else 'Invoices' }}</h1>
       {% if stats.queued + stats.processing %}<p class="muted small">{{ stats.queued + stats.processing }} in queue</p>{% endif %}
       {% if shown %}<p class="small"><strong>Showing: {{ shown | join(', ') }}</strong></p>{% endif %}
     </div>

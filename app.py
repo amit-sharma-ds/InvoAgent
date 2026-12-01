@@ -1,7 +1,7 @@
 """Flask web app for the invoice parser.
 
 Sidebar tabs: Dashboard (the start page), Companies, Add invoices (files, phone camera photo, paste, a folder
-on this PC), Invoices (with their line items and downloads), Review queue, Vendors.
+on this PC), Invoices (with their line items and downloads), Review / Duplicates, Vendors.
 Data: MongoDB when MONGODB_URI is set (shared by every computer and the server), else SQLite in
 data/live (see config.py).
 JSON API: POST /api/parse, GET /api/invoices, GET /api/batches/<id>, GET /health.

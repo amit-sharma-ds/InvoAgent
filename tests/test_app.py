@@ -44,7 +44,7 @@ def test_pages_render(client):
 
 def test_sidebar_has_tabs_and_no_demo_workspace(client):
     html = client.get("/dashboard").data.decode("utf-8")
-    for tab in ["Dashboard", "Companies", "Add invoices", "Invoices", "Review queue", "Vendors"]:
+    for tab in ["Dashboard", "Companies", "Add invoices", "Invoices", "Review / Duplicates", "Vendors"]:
         assert tab in html
     assert "Overview" not in html  # one start page: its counts and recent invoices are on the Dashboard
     assert "Phone camera</a>" not in html  # the camera page is part of Add invoices
@@ -606,7 +606,7 @@ def test_every_list_shows_when_an_invoice_was_uploaded(client, monkeypatch):
 
 
 def test_the_lists_have_one_status_filter(client):
-    """Invoices and line items: one status choice (all / pending / approved / rejected). The Review queue is
+    """Invoices and line items: one status choice (all / pending / approved / rejected). Review / Duplicates is
     already the list of what needs review, so it has no tick box for that; the Dashboard's 'failed' still opens
     its list."""
     for url in ("/invoices", "/invoices?sheet=items"):
