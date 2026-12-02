@@ -3,7 +3,8 @@
 # InvoAgent
 
 **Live:** https://invoagent.onrender.com (Render free plan: it sleeps after 15 minutes without visits and wakes
-in about a minute; stored invoices are reset when it restarts or is redeployed; OCR of photos is slow on its 0.1 CPU).
+in about a minute; invoices are kept in MongoDB, so a restart or deploy loses nothing; OCR is slower on its 0.1 CPU:
+6-35 s per bill).
 
 Invoice data from PDFs, scans and phone photos. Extract structured data from invoices in any layout (text PDFs, scanned PDFs, scans, phone photos),
 store every result in a database, review it in a table, and export it to Excel / CSV.
@@ -20,6 +21,48 @@ Works from:
 
 No model training is required. See [Do I need a training dataset?](#do-i-need-a-training-dataset).
 
+## Accuracy, speed and models at a glance
+
+Measured on 30 November 2026 with the reading code in this repository (later changes were to the pages only); the
+real handwritten bills were read again on 2 December with the same result. The development PC is a busy 2-core i3.
+
+| Kind of bill | How it is read | Tested on | Fields right | Time per page (development PC) |
+|---|---|---|---|---|
+| **Printed, digital PDF** (Tally or other accounting export, an emailed PDF: it has a text layer) | The text layer, with **PyMuPDF** (no OCR) | 200 SuperStore-layout PDFs; the synthetic set's digital PDFs | **100%** (200 of 200 invoices; synthetic all right) | under 1 s |
+| **Printed, scanned** (office scanner, scanned PDF, screenshot) | **RapidOCR** with PaddleOCR **PP-OCRv6 tiny** on ONNX Runtime | katanaml test and validation (public dataset); synthetic scans | **99.3% and 99.6%** (282 of 284, 526 of 528: the misses are wrong labels in the dataset); synthetic 100% | 4-6 s |
+| **Printed, phone photo** | The same, after OpenCV flattens the page | 9 phone photos of a Tally GST invoice; 12 SuperStore-style photos; synthetic photos | **100%** (90 of 90, 132 of 132) | 5-8 s |
+| **Handwritten bill-book form** (photo or scan) | The same, plus **PP-OCRv6 small** (8-bit) for the lines the first model doubts | Look-alike forms (dummy data, 3 hand styles, photo and scan); 6 real handwritten bills (kept private, never in this repository) | **96%** (96 of 100) and **93%** (89 of 96) | 10-20 s |
+
+On the server (Render free plan, 0.1 CPU) the 22 company bills read so far (all read by OCR, 1-2 pages) took
+6-35 s each, half of them 12 s or less (the app's own processing times).
+
+**Is it 100% right?** Not on every field: no reader of photos and handwriting is. So the app proves what it can and
+asks only about the rest:
+- **Amounts are proven:** subtotal + tax - discount = total, the line items add up to the subtotal, CGST = SGST, and
+  the total equals the amount in words. Amounts that pass are saved without a person. A misread GSTIN is
+  repaired with its check digit where it can be.
+- **An invoice goes to Review / Duplicates only when something is not proven:** a required field (number, date,
+  seller, total) is missing, a check fails, or the reading is unsure. Every other invoice is saved as read, and a
+  possible duplicate waits there too.
+- **What no check can prove** is the spelling of a name or of an item's description. On the 6 real handwritten
+  bills all numbers, dates and amounts were right; the 7 wrong fields were 1 buyer's name and 6 item descriptions of
+  one hard-to-read bill.
+- Fill in a missing field before approving: an approved invoice without a date is left out of the dashboard's GST
+  figures.
+
+**Why these models.** PP-OCRv6 tiny (6 MB) is the fastest model that reads as well as Tesseract or better on a CPU
+without a GPU: 3-5x faster on the same pages. For handwriting the *small* recogniser is used; the larger *medium*
+one read handwritten lines worse in a test and was 4.5x slower, and 8-bit weights made *small* 27% faster and as
+accurate. Tesseract 5 is kept only as a fallback. Labels are matched by meaning with `all-MiniLM-L6-v2` on a PC,
+and with synonyms and rapidfuzz on the server, with the same results on every test set. Reading handwriting better
+still would take a large vision-language model on a GPU: it does not fit the free server, and a cloud AI service
+would send the company's invoices outside, so neither is used.
+
+**Which dataset.** None is used for training: the reader is rules plus pretrained models, and datasets only measure
+it. The best public set for printed invoices is DocILE (see [Datasets for testing](#datasets-for-testing)). No
+public set has Indian GST bills or handwritten bill books, so the best test set is 100-200 of the company's own
+approved invoices; they never go into this repository.
+
 ### How fast (measured on the development PC)
 
 The development PC is a 2-core / 4-thread Intel i3-3240 that also runs other programs. Time from upload
@@ -30,8 +73,8 @@ to finished result, one invoice at a time:
 | **Digital PDF** (Tally or other accounting export, an emailed PDF: it has a text layer) | **under 1 s** (about 0.03 s each in bulk) |
 | **Scanned PDF** (office scanner, a phone's *scan document* PDF: no text layer) | about **4-6 s** per page (was 13 s) |
 | **Image file** PNG / JPG / JPEG / JFIF / TIFF / BMP / WEBP (a scan, a screenshot; a picture dragged from WhatsApp Web without a file extension is read by its type) | about **4-6 s** per page (was 18 s) |
-| **Phone photo** (*Take photo* on the Add invoices page, or a photo from the gallery) | about **3-5 s** plus the upload (a SuperStore-style page ~3 s, a dense Tally GST page ~4-5 s); sideways about 5 s; upside down about 7 s |
-| **Bill-book form filled in by hand** (photo or scan) | about **6-9 s** |
+| **Phone photo** (*Take photo* on the Add invoices page, or a photo from the gallery) | about **5-8 s** plus the upload (on average a SuperStore-style page 5 s, a dense Tally GST page 8 s, in the latest run with the PC busy; 3-5 s on a quieter PC); sideways and upside down a few seconds more |
+| **Bill-book form filled in by hand** (photo or scan) | about **10-20 s** (look-alike forms 9 s on average; real bill photos 10-20 s) |
 
 - Photos, scans and scanned PDFs are read by a small neural OCR model (PaddleOCR PP-OCRv6 tiny on ONNX
   Runtime) instead of Tesseract: on the same phone photos and the same busy PC, 22-32 s became about 4-5 s with
@@ -468,6 +511,8 @@ python scripts/evaluate.py --dir datasets/katanaml/test
 | Synthetic set made by `scripts/make_sample_invoices.py` | 20 invoices in 5 layouts (GST India, EU, US classic, label-only, vendor) × 4 forms (digital PDF, scan, scanned PDF, phone photo) | 100% |
 | SuperStore layout | 200 PDFs + 40 scans / photos + 12 phone-style photos | 100% / 39 of 40 / 12 of 12 |
 | Real phone photos of a Tally GST invoice | 6 photos + 3 turned copies | 90 of 90 fields |
+| Look-alike bill-book forms filled in by hand (dummy data) | 3 handwriting styles, each as a phone photo and a scan | 96 of 100 fields |
+| Real handwritten bills (the company's own; kept private, not in this repository) | 6 photos | 89 of 96 fields |
 
 **Best single public dataset for wider testing: DocILE** (Rossum), https://github.com/rossumai/docile ·
 https://docile.rossum.ai. About 6,700 real business documents (mostly invoices, scanned and digital, many
@@ -510,9 +555,9 @@ tested Windows install (checked by hash), and the web app. Render (or any Docker
 
 1. Render → **New → Web Service** → connect this GitHub repository (or paste its public URL). Render detects the
    Dockerfile; leave the start command empty.
-2. **Instance type.** OCR needs CPU. A phone photo needs about 3-5 s of CPU time, so Render's free instance
-   (0.1 CPU) is slower than the development PC (not timed there); scans read by Tesseract take several minutes
-   there. A 1-CPU instance is about as fast as the development PC.
+2. **Instance type.** OCR needs CPU. A phone photo needs about 3-6 s of CPU time, so Render's free instance
+   (0.1 CPU) is slower than the development PC: real company bills took 6-35 s each there, half of them 12 s or
+   less. A 1-CPU instance is about as fast as the development PC.
 3. **Environment variables:**
 
    | Name | Value |
@@ -677,7 +722,7 @@ the circled quantity '①' as 1). Then:
 | The form's printed border on a scan | Not taken for the page edge, so the header (seller, GSTIN) is kept |
 
 Measured on look-alike bill-book forms (dummy data, three handwriting styles, each as a phone photo and as a
-scan): 95 of 100 fields (every date right), about 4-7 s per page; the rest were letters the models misread (a written '1' read
+scan): 96 of 100 fields, about 9 s per page; the rest were letters the models misread (a written '1' read
 as '7'). Handwriting varies far more than print: check handwritten invoices in **Review / Duplicates** before
 approving them.
 
